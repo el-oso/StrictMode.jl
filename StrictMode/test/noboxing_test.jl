@@ -372,6 +372,11 @@ end
         @test isnothing(StrictMode._alloc_signals(f, T; mode = :boxing).abscontainer)
         @test !StrictMode._failed(only(proof_findings(f, T; guarantees = (:noboxing,))))
     end
+    # Iterating the containers inlines, so no `(element, state)` tuple survives to be allocated.
+    for (f, T) in ((walk_dict, (Dict{String, Any},)), (walk_vec, (Vector{Any},)))
+        @test !StrictMode._failed(only(findings(f, T; guarantees = (:noalloc,))))
+        @test !StrictMode._failed(only(proof_findings(f, T; guarantees = (:noalloc,))))
+    end
     @test (@test_logs @assert_noboxing walk_dict(D)) == 11
     @test all(
         f -> f.status === :pass,
@@ -396,6 +401,8 @@ end
     return_getindex(x::Vector{Any}) = @noinline getindex(x, 1)
     return_value(d::Dict{String, Any}) = d["a"]
     return_iterated(x::Vector{Any}) = (y = @noinline iterate(x); y === nothing ? 0 : y[1])
+    return_asserted(x::Vector{Any}) = x[1]::Number
+    return_barrier(x::Vector{Any}) = Base.inferencebarrier(x[1])
     function captured(n::Int)
         s = 0
         f = () -> (s += n)
@@ -406,7 +413,8 @@ end
             (store_int!, (Vector{Any}, Int)), (build_ints, (Int,)), (build_strings, (String,)),
             (dispatch_elem, (Vector{Any},)), (add_elem, (Vector{Any},)), (dispatch_value, (Dict{String, Any},)),
             (return_elem, (Vector{Any},)), (return_getindex, (Vector{Any},)), (return_value, (Dict{String, Any},)),
-            (return_iterated, (Vector{Any},)), (captured, (Int,)),
+            (return_iterated, (Vector{Any},)), (return_asserted, (Vector{Any},)), (return_barrier, (Vector{Any},)),
+            (captured, (Int,)),
         )
         scan = only(findings(f, T; guarantees = (:noboxing,)))
         @test StrictMode._failed(scan)
@@ -414,4 +422,35 @@ end
     end
     # A container the function allocates is still named as the cause.
     @test StrictMode._alloc_signals(build_strings, (String,); mode = :boxing).abscontainer === Any
+end
+
+@testitem ":noboxing fails run-time dispatch on the elements of a container read from a field" begin
+    using StrictMode, StrictModeTest
+    # Reading the container is a load; what the Base callee does with each element is a dynamic call,
+    # and both tiers find it there.
+    struct RealHolder
+        v::Vector{Real}
+    end
+    struct AnyHolder
+        d::Dict{String, Any}
+    end
+    total(h::RealHolder) = sum(h.v)
+    show_all(h::RealHolder) = foreach(println, h.v)
+    total_values(h::AnyHolder) = sum(values(h.d))
+    for (f, T) in ((total, (RealHolder,)), (show_all, (RealHolder,)), (total_values, (AnyHolder,)))
+        @test StrictMode._failed(only(findings(f, T; guarantees = (:noboxing,))))
+        @test StrictMode._failed(only(proof_findings(f, T; guarantees = (:noboxing,))))
+    end
+end
+
+@testitem "the scan still reports a read from an inline isbits-union slot" begin
+    using StrictMode
+    # An isbits union is stored inline, so the element is copied out rather than handed back as a
+    # reference; the scan reports such a load whatever is done with it. The proof does not report
+    # these two shapes.
+    first_union(v::Vector{Union{Int, Float64}}) = v[1]
+    first_maybe(m::Memory{Union{Nothing, Int}}) = m[1]
+    for (f, T) in ((first_union, (Vector{Union{Int, Float64}},)), (first_maybe, (Memory{Union{Nothing, Int}},)))
+        @test StrictMode._failed(only(findings(f, T; guarantees = (:noboxing,))))
+    end
 end

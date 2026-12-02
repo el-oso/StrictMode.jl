@@ -2,7 +2,7 @@
 
 ## 0.5.25
 
-### Fixed: `:noboxing`'s scan failed every reader of a `Dict{String, Any}` or `Vector{Any}`
+### Fixed: the scan failed every reader of a `Dict{String, Any}` or `Vector{Any}`
 
 The value-free scan reported boxing for any load of an element of a container that holds `Any`:
 a `memoryrefget` with a non-concrete result, in the checked function or in a Base callee it
@@ -10,20 +10,26 @@ follows (`getindex`, `iterate`), and, separately, any value in the checked funct
 abstract-eltype `Array` or `Memory` (the `abstract-eltype container` note). Iterating a
 `Dict{String, Any}` produces both, so no function reading one could pass `:noboxing` or `:noalloc`,
 even one that narrows every value with `isa` and dispatches nothing — a shape the proof
-(`@test_noboxing`, `test_signatures`) already passes.
+(`@test_noboxing`, `test_signatures`) already passes. `:typestable` was affected the same way: its
+depth-0 boxing signal reported such a reader as internally unstable, and `_instability_cause` named
+`:abstract_eltype` for a function whose return was stable.
 
 Loading an element of memory whose slots hold references returns a pointer to an object that is
 already boxed; it allocates nothing. The scan now reads it that way (`_element_load`), and the
 `tuple` that `iterate` builds around such an element is not reported under `:noboxing`. The
 abstract-eltype container note is recorded only for a container the function itself makes or is
-handed by a callee, not for one it reads from a field, an element or a narrowing.
+handed by a callee, not for one it reads from a field, an element or a narrowing. A walk over a
+`Dict{String, Any}` or `Vector{Any}` that narrows every value now passes `:noboxing`, `:noalloc` and
+`:typestable` in both tiers.
 
 What stays reported: storing an isbits value into an `Any` slot, building an `Any` container, a
-call on an un-narrowed element that is looked up at run time, a captured variable's `Core.Box`, and
-returning an element of an `Any` container un-narrowed from the checked function (`_element_value`
-follows it through narrowing nodes, tuples and Base callees). The proof does not report that last
-shape, since nothing is allocated; the scan reported it before and still does. A runtime index
-into a `Tuple` of `Any` fields is still reported; the proof reports it too.
+call on an element that is looked up at run time (in the function or in a Base callee such as
+`sum` over a container read from a field), a captured variable's `Core.Box`, a load from an inline
+isbits-union slot, and returning an element of an `Any` container from the checked function without
+narrowing it to a concrete type (`_element_value` follows it through PiNodes, `typeassert` and
+`inferencebarrier` to an abstract type, tuples and Base callees). The proof reports neither of the
+last two shapes, since nothing is allocated; the scan reported both before and still does. A
+runtime index into a `Tuple` of `Any` fields is still reported; the proof reports it too.
 
 ## 0.5.4
 

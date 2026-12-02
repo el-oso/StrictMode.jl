@@ -124,10 +124,11 @@ StrictMode/src/
                         reference (an inline field does box: 16 B measured), and a memoryrefget from
                         memory whose eltype is not stored inline (_element_load: an element of a
                         Vector{Any} or a Dict's values, already boxed). Such an element stays
-                        tracked (_element_value, through PiNode/PhiNode/constant getfield/tuple/
-                        :new and into callee bodies via _returns_element): the top frame RETURNING
-                        it un-narrowed is boxing, and under :boxing a `tuple` holding it
-                        (_element_tuple, iterate's `(el, i)`) is not. `abscontainer` is set only by
+                        tracked (_element_value, through PiNode/PhiNode/typeassert/compilerbarrier/
+                        constant getfield/tuple/:new and into callee bodies via
+                        _returns_element): the top frame RETURNING it un-narrowed is boxing, and
+                        under :boxing a `tuple` holding it (_element_tuple, iterate's `(el, i)`)
+                        is not. `abscontainer` is set only by
                         a statement that makes or receives a container, never by one that reads it
                         (_reads_container: getfield, typeassert, memoryrefget, PiNode, PhiNode). `depth`
                         counts levels of BASE only — the package's own helpers are followed to the end,

@@ -186,9 +186,11 @@ function _reads_container(ci, st)
 end
 
 # Whether SSA value `v` of `ci` holds an element read from reference-holding memory (`_element_load`)
-# or a value built from one, not yet narrowed: followed through `PiNode`s, `PhiNode`s, constant-field
-# `getfield`s, `tuple`s and `:new`s, and into the bodies of resolved callees whose return value is
-# such an element (`getindex`, `iterate`, `get`). `visited` holds the callee keys already entered.
+# or a value built from one: followed through `PiNode`s, `PhiNode`s, `typeassert`s,
+# `compilerbarrier`s, constant-field `getfield`s, `tuple`s and `:new`s, and into the bodies of resolved
+# callees whose return value is such an element (`getindex`, `iterate`, `get`). A narrowing to an
+# abstract type is followed; one to a concrete type gives a value the return rule does not ask about.
+# `visited` holds the callee keys already entered.
 function _element_value(ci, @nospecialize(sig), @nospecialize(v), visited::Base.IdSet{Any}, ids::Base.BitSet = Base.BitSet())
     v isa Core.SSAValue || return false
     v.id in ids && return false
@@ -214,6 +216,8 @@ function _element_value(ci, @nospecialize(sig), @nospecialize(v), visited::Base.
     callee = _static_callee(ci, st.args[1])
     callee === Core.memoryrefget && return _element_load(ci, sig, st)
     callee === Core.tuple && return any(a -> _element_value(ci, sig, a, visited, ids), st.args[2:end])
+    callee === Core.typeassert && length(st.args) >= 2 && return _element_value(ci, sig, st.args[2], visited, ids)
+    callee === Core.compilerbarrier && length(st.args) >= 3 && return _element_value(ci, sig, st.args[3], visited, ids)
     return _static_getfield(callee, st) && _element_value(ci, sig, st.args[2], visited, ids)
 end
 
