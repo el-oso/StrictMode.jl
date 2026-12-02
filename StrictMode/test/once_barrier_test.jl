@@ -112,7 +112,7 @@ end
     @test_throws StrictViolation (@test_noalloc caller(4))
 end
 
-@testitem "a barrier call that ALSO reads an abstract-eltype container is not exempted (the proof must not be laxer than the scan)" begin
+@testitem "a barrier call that ALSO takes an abstract-eltype container from a callee is not exempted (the proof must not be laxer than the scan)" begin
     using StrictMode, StrictModeTest
     # Without also checking `abscontainer`, the exemption gate would pass :full while :fast's own
     # `_findings_fast` correctly fails via `sig.abscontainer !== nothing` (check.jl) — a barrier
@@ -122,7 +122,10 @@ end
     struct AbsContainerHolder
         v::Vector{Real}
     end
-    lenplus(h::AbsContainerHolder) = length(h.v) + _AC_ONCE()
+    # A container a callee returns is counted: the scan cannot tell whether the callee made it. A
+    # container read from a field of the argument is not (`_reads_container`).
+    @noinline ac_vec(h::AbsContainerHolder) = h.v
+    lenplus(h::AbsContainerHolder) = length(ac_vec(h)) + _AC_ONCE()
 
     sig = StrictMode._alloc_signals(lenplus, (AbsContainerHolder,))
     @test sig.barrier

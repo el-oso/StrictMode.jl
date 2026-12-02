@@ -78,8 +78,17 @@ end
     struct Sq <: Shape
         s::Float64
     end
+    struct Tri <: Shape
+        b::Float64
+    end
+    struct Hex <: Shape
+        a::Float64
+    end
+    # Four methods, more than `max_methods`: `area(a)` on a `Shape` element is looked up at run time.
     area(c::Circ) = 3.14 * c.r^2
     area(s::Sq) = s.s^2
+    area(t::Tri) = t.b / 2
+    area(h::Hex) = 2.6 * h.a^2
     @noinline dispatch_sum(v::Vector{Shape}) = sum(a -> area(a), v)
     caller(v::Vector{Shape}) = dispatch_sum(v)
     fs = StrictMode.findings(caller, (Vector{Shape},); guarantees = (:noboxing,))

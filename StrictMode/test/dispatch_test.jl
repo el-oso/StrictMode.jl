@@ -25,7 +25,7 @@
     readcon(a::ConcField) = a.x + 1.0
     sumany(v::Vector{Any}) = (
         t = 0.0; for x in v
-            t += x::Float64
+            t += x
         end; t
     )
     refl(x::Int) = Base.return_types(sin, (Float64,))[x]      # returns Any: reflection decides the type
@@ -143,7 +143,7 @@ end
     tup(n::Int) = ntuple(i -> i, n)
     sumdict(d::Dict{String, Any}) = (
         t = 0.0; for (_, v) in d
-            t += v::Float64
+            t += v
         end; t
     )
     boxed(); tup(3); sumdict(Dict{String, Any}("a" => 1.0))
@@ -250,7 +250,9 @@ end
     module Narrowed
     global G = 1
     f(x::Int) = (g = G; g isa String ? g : [1])
-    mutable struct B; a::Any; end
+    mutable struct B
+        a::Any
+    end
     fb(b::B) = (v = b.a; v isa Int ? v : "s")
     fa(x::String, c::Bool) = c ? x : [1.0]
     end

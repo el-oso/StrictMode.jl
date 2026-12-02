@@ -121,7 +121,15 @@ StrictMode/src/
                         still looked up at run time). _plain_load names the builtins whose non-concrete
                         result is a reference handed back, not a box: typeassert, Core.current_scope,
                         and a run-time-field getfield on a struct whose fields are ALL held by
-                        reference (an inline field does box: 16 B measured). `depth`
+                        reference (an inline field does box: 16 B measured), and a memoryrefget from
+                        memory whose eltype is not stored inline (_element_load: an element of a
+                        Vector{Any} or a Dict's values, already boxed). Such an element stays
+                        tracked (_element_value, through PiNode/PhiNode/constant getfield/tuple/
+                        :new and into callee bodies via _returns_element): the top frame RETURNING
+                        it un-narrowed is boxing, and under :boxing a `tuple` holding it
+                        (_element_tuple, iterate's `(el, i)`) is not. `abscontainer` is set only by
+                        a statement that makes or receives a container, never by one that reads it
+                        (_reads_container: getfield, typeassert, memoryrefget, PiNode, PhiNode). `depth`
                         counts levels of BASE only — the package's own helpers are followed to the end,
                         bounded by _SCAN_BODY_BUDGET, and a scan that read less than the whole tree is
                         `truncated`, which findings report as :fail SM0207, never :pass. A callee result

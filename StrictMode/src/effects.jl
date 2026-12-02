@@ -136,6 +136,7 @@ end
 # the checked function, so reading it as boxing reports the guard against the function it guards.
 function _plain_load(ci, @nospecialize(sig), @nospecialize(callee), st::Expr)
     (callee === Core.typeassert || (isdefined(Core, :current_scope) && callee === Core.current_scope)) && return true
+    callee === Core.memoryrefget && return _element_load(ci, sig, st)
     if callee === Core.compilerbarrier && length(st.args) >= 3
         A = _stmt_arg_type(ci, sig, st.args[3])
         A isa Core.Const && (A = Core.Typeof(A.val))
@@ -146,6 +147,87 @@ function _plain_load(ci, @nospecialize(sig), @nospecialize(callee), st::Expr)
     R isa Core.Const && (R = Core.Typeof(R.val))
     (R isa DataType && isconcretetype(R) && !(R <: Tuple)) || return false
     return all(i -> !Base.allocatedinline(fieldtype(R, i)), 1:fieldcount(R))
+end
+
+# A `memoryrefget` from memory whose slots hold references (`Memory{Any}`, the storage of a
+# `Vector{Any}` and of a `Dict`'s values): the element is an object that is already boxed, and the
+# load hands back its pointer. A slot stored inline (an isbits union) is copied out and boxed.
+function _element_load(ci, @nospecialize(sig), st::Expr)
+    length(st.args) >= 2 || return false
+    R = _stmt_arg_type(ci, sig, st.args[2])
+    R isa Core.Const && (R = Core.Typeof(R.val))
+    (R isa DataType && R <: Core.GenericMemoryRef) || return false
+    E = eltype(R)
+    return E isa Type && !Base.allocatedinline(E)
+end
+
+# A `tuple` whose type is abstract only because it holds such loaded elements, as `iterate` over a
+# `Vector{Any}` builds `(element, state)`. It is a builtin and dispatches nothing; building it
+# allocates, which `:noboxing` does not ask about. The other modes still report the call.
+function _element_tuple(ci, @nospecialize(sig), @nospecialize(callee), st::Expr)
+    callee === Core.tuple || return false
+    for a in st.args[2:end]
+        A = _stmt_arg_type(ci, sig, a)
+        A isa Core.Const && continue
+        (A isa Type && isconcretetype(A)) && continue
+        _element_value(ci, sig, a, Base.IdSet{Any}()) || return false
+    end
+    return true
+end
+
+# Whether the statement producing an abstract-eltype container only reads one that already exists:
+# a field load, an element load, or a narrowing of another value. Such a container is not this
+# body's anti-pattern; a body that dispatches on its elements is reported at that call.
+function _reads_container(ci, st)
+    (st isa Core.PiNode || st isa Core.PhiNode) && return true
+    Meta.isexpr(st, :call) || return false
+    callee = _static_callee(ci, st.args[1])
+    return callee === Core.getfield || callee === Core.typeassert || callee === Core.memoryrefget
+end
+
+# Whether SSA value `v` of `ci` holds an element read from reference-holding memory (`_element_load`)
+# or a value built from one, not yet narrowed: followed through `PiNode`s, `PhiNode`s, constant-field
+# `getfield`s, `tuple`s and `:new`s, and into the bodies of resolved callees whose return value is
+# such an element (`getindex`, `iterate`, `get`). `visited` holds the callee keys already entered.
+function _element_value(ci, @nospecialize(sig), @nospecialize(v), visited::Base.IdSet{Any}, ids::Base.BitSet = Base.BitSet())
+    v isa Core.SSAValue || return false
+    v.id in ids && return false
+    push!(ids, v.id)
+    st = ci.code[v.id]
+    st isa Core.PiNode && return _element_value(ci, sig, st.val, visited, ids)
+    if st isa Core.PhiNode
+        for k in eachindex(st.values)
+            isassigned(st.values, k) && _element_value(ci, sig, st.values[k], visited, ids) && return true
+        end
+        return false
+    end
+    if Meta.isexpr(st, :new)
+        return any(a -> _element_value(ci, sig, a, visited, ids), st.args[2:end])
+    end
+    if Meta.isexpr(st, :invoke)
+        a1 = st.args[1]
+        mi = a1 isa Core.CodeInstance ? a1.def : a1
+        mi isa Core.MethodInstance || return false
+        return _returns_element(_callee_key(mi), visited)
+    end
+    Meta.isexpr(st, :call) || return false
+    callee = _static_callee(ci, st.args[1])
+    callee === Core.memoryrefget && return _element_load(ci, sig, st)
+    callee === Core.tuple && return any(a -> _element_value(ci, sig, a, visited, ids), st.args[2:end])
+    return _static_getfield(callee, st) && _element_value(ci, sig, st.args[2], visited, ids)
+end
+
+# Whether the body `key` (`_callee_key`) can return an element `_element_value` describes.
+function _returns_element(@nospecialize(key), visited::Base.IdSet{Any})
+    key in visited && return false
+    push!(visited, key)
+    ci = _typed_body(key)
+    isnothing(ci) && return false
+    sig = _key_sig(key)
+    for st in ci.code
+        st isa Core.ReturnNode && isdefined(st, :val) && _element_value(ci, sig, st.val, visited) && return true
+    end
+    return false
 end
 
 # `AbstractDict` accessors whose appearance on the hot path means a runtime keyed lookup — the
@@ -919,8 +1001,10 @@ function _handler_filter(code::Vector{Any}, d::Int)
     i = _skip_nothing(code, i + 1)
     i < n || return nothing
     st = code[i]
-    (Meta.isexpr(st, :call) && length(st.args) == 3 && _static_callee(nothing, st.args[1]) === Core.isa &&
-        st.args[2] == e) || return nothing
+    (
+        Meta.isexpr(st, :call) && length(st.args) == 3 && _static_callee(nothing, st.args[1]) === Core.isa &&
+            st.args[2] == e
+    ) || return nothing
     a = st.args[3]
     T = a isa Type ? a : _static_callee(nothing, a)
     T isa Type || return nothing
@@ -1709,8 +1793,10 @@ function _handed_params(sig::DataType)
     owner = _demangle(nm)
     owner === nm && return ps
     return Iterators.filter(ps) do P
-        !(P isa DataType && isdefined(P, :instance) && P.instance isa Function &&
-          nameof(P.instance) === owner && parentmodule(P.instance) === parentmodule(F))
+        !(
+            P isa DataType && isdefined(P, :instance) && P.instance isa Function &&
+                nameof(P.instance) === owner && parentmodule(P.instance) === parentmodule(F)
+        )
     end
 end
 
@@ -2107,8 +2193,15 @@ function _scan_ci(
     schedstmt(i) = insched() ? _stmt_in_scheduler(ci, key, i, true, unsplit()) : _stmt_in_scheduler(ci, key, i, false, false)
     for (i, st) in enumerate(ci.code)
         local T = ci.ssavaluetypes[i]
-        if top && abscontainer === nothing && _abstract_container(T)
+        if top && abscontainer === nothing && _abstract_container(T) && !_reads_container(ci, st)
             abscontainer = eltype(T)
+        end
+        # An element of reference-holding memory is loaded without a box (`_element_load`); handing it
+        # out of the checked call un-narrowed passes the box on to a caller that has to dispatch on it.
+        if top && !boxing && st isa Core.ReturnNode && isdefined(st, :val) && !dead[i] &&
+                _boxy(_stmt_arg_type(ci, sig, st.val)) && _element_value(ci, sig, st.val, Base.IdSet{Any}())
+            boxing = true
+            isnothing(trace) || push!(trace, (i, st, :boxing))
         end
         if !boxing && (Meta.isexpr(st, :new) || Meta.isexpr(st, :foreigncall)) && !dead[i] &&
                 _boxing_store(ci, sig, st) && !schedstmt(i)
@@ -2291,7 +2384,8 @@ function _scan_ci(
                     boxing = true
                     isnothing(trace) || push!(trace, (i, st, :boxing))
                 end
-            elseif _nonconcrete(T) && !_static_getfield(callee, st) && !_plain_load(ci, sig, callee, st)
+            elseif _nonconcrete(T) && !_static_getfield(callee, st) && !_plain_load(ci, sig, callee, st) &&
+                    !(mode === :boxing && _element_tuple(ci, sig, callee, st))
                 # A *dynamic* call with any non-concrete result boxes — including a small union
                 # (the founding runtime-tuple-index trap): union-split is a resolved-callee
                 # (`:invoke`) optimization, it does not save a dynamic `:call`. EXCEPT a

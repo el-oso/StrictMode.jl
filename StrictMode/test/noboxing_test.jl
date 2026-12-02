@@ -309,3 +309,109 @@ end
     @test @allocated(ref_any!(r, 2.0)) == 16
     @test @allocated(literal!(r)) == 0
 end
+
+@testitem ":noboxing passes a walk that reads Any elements and narrows each with isa" begin
+    using StrictMode, StrictModeTest
+    # Loading an element of a `Vector{Any}`, or of the `Memory{Any}` behind a `Dict{String, Any}`,
+    # hands back a reference to an object that is already boxed: nothing is allocated. A walk that
+    # narrows every value before using it boxes nothing and dispatches nothing, and both tiers say so.
+    function walk_vec(x::Vector{Any})
+        n = 0
+        for y in x
+            if y isa Int
+                n += y
+            elseif y isa Float64
+                n += round(Int, y)
+            elseif y isa String
+                n += ncodeunits(y)
+            elseif y isa Bool
+                n += Int(y)
+            elseif y isa Nothing
+                n += 0
+            elseif y isa Vector{Any}
+                n += walk_vec(y)
+            elseif y isa Dict{String, Any}
+                n += walk_dict(y)
+            end
+        end
+        return n
+    end
+    function walk_dict(d::Dict{String, Any})
+        n = 0
+        for (k, v) in d
+            n += ncodeunits(k)
+            if v isa Int
+                n += v
+            elseif v isa Float64
+                n += round(Int, v)
+            elseif v isa String
+                n += ncodeunits(v)
+            elseif v isa Bool
+                n += Int(v)
+            elseif v isa Nothing
+                n += 0
+            elseif v isa Vector{Any}
+                n += walk_vec(v)
+            elseif v isa Dict{String, Any}
+                n += walk_dict(v)
+            end
+        end
+        return n
+    end
+    first_isa(x::Vector{Any}) = x[1] isa Int
+    getindex_isa(x::Vector{Any}) = (@noinline getindex(x, 1)) isa Int
+    iterate_empty(x::Vector{Any}) = (y = @noinline iterate(x); y === nothing)
+    lookup_asserted(d::Dict{String, Any}) = d["a"]::Int + 1
+    D = Dict{String, Any}("a" => 1, "b" => Any[2, "xy", 1.0, true, nothing], "c" => Dict{String, Any}("d" => nothing))
+    @test walk_dict(D) == 11
+    for (f, T) in (
+            (walk_dict, (Dict{String, Any},)), (walk_vec, (Vector{Any},)), (first_isa, (Vector{Any},)),
+            (getindex_isa, (Vector{Any},)), (iterate_empty, (Vector{Any},)), (lookup_asserted, (Dict{String, Any},)),
+        )
+        @test !StrictMode._failed(only(findings(f, T; guarantees = (:noboxing,))))
+        @test isnothing(StrictMode._alloc_signals(f, T; mode = :boxing).abscontainer)
+        @test !StrictMode._failed(only(proof_findings(f, T; guarantees = (:noboxing,))))
+    end
+    @test (@test_logs @assert_noboxing walk_dict(D)) == 11
+    @test all(
+        f -> f.status === :pass,
+        test_signatures([(walk_dict, (Dict{String, Any},)), (walk_vec, (Vector{Any},))]; guarantees = (:typestable, :noboxing))
+    )
+end
+
+@testitem ":noboxing still fails the boxing and dispatch a reader of Any elements does itself" begin
+    using StrictMode, StrictModeTest
+    store_int!(x::Vector{Any}, n::Int) = (x[1] = n; nothing)
+    build_ints(n::Int) = (v = Any[]; push!(v, n); v)
+    build_strings(s::String) = (v = Any[]; push!(v, s); v)
+    # Four methods: more than `max_methods`, so a call on an un-narrowed element is looked up at run time.
+    kind(::Int) = 1
+    kind(::Float64) = 2
+    kind(::String) = 3
+    kind(::Nothing) = 4
+    dispatch_elem(x::Vector{Any}) = kind(x[1])
+    add_elem(x::Vector{Any}) = x[1] + 1
+    dispatch_value(d::Dict{String, Any}) = kind(d["a"])
+    return_elem(x::Vector{Any}) = x[1]
+    return_getindex(x::Vector{Any}) = @noinline getindex(x, 1)
+    return_value(d::Dict{String, Any}) = d["a"]
+    return_iterated(x::Vector{Any}) = (y = @noinline iterate(x); y === nothing ? 0 : y[1])
+    function captured(n::Int)
+        s = 0
+        f = () -> (s += n)
+        f()
+        return s
+    end
+    for (f, T) in (
+            (store_int!, (Vector{Any}, Int)), (build_ints, (Int,)), (build_strings, (String,)),
+            (dispatch_elem, (Vector{Any},)), (add_elem, (Vector{Any},)), (dispatch_value, (Dict{String, Any},)),
+            (return_elem, (Vector{Any},)), (return_getindex, (Vector{Any},)), (return_value, (Dict{String, Any},)),
+            (return_iterated, (Vector{Any},)), (captured, (Int,)),
+        )
+        scan = only(findings(f, T; guarantees = (:noboxing,)))
+        @test StrictMode._failed(scan)
+        @test scan.code === :SM0003
+    end
+    # A container the function allocates is still named as the cause.
+    @test StrictMode._alloc_signals(build_strings, (String,); mode = :boxing).abscontainer === Any
+end
