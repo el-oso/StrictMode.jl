@@ -170,6 +170,7 @@ function _element_tuple(ci, @nospecialize(sig), @nospecialize(callee), st::Expr)
         A = _stmt_arg_type(ci, sig, a)
         A isa Core.Const && continue
         (A isa Type && isconcretetype(A)) && continue
+        _holds_boxed_merge(ci, sig, a) && return false
         _element_value(ci, sig, a, Base.IdSet{Any}()) || return false
     end
     return true
@@ -1681,6 +1682,43 @@ function _boxed_on_store(ci, @nospecialize(sig), @nospecialize(v))
     return true
 end
 
+# A type whose values are carried as a reference: `Any` or an abstract type. A `Union` is carried with
+# a type tag beside its isbits members, and a concrete type as itself.
+function _reference_carried(@nospecialize(T))
+    T = _unwrap_lattice(T)
+    return T isa Type && !(T isa Union) && T !== Union{} && !isconcretetype(T)
+end
+
+# Does statement `i` box a value to carry it as a reference? A `PhiNode` of such a type boxes each
+# incoming value that `_boxed_on_store` counts: `n > 0 ? x[1] : n` over a `Vector{Any}` allocates a box
+# for `n`. A `ReturnNode` does the same in a body that returns a reference on another path, as
+# `get(d, key, default)` returns an isbits `default` beside a value of a `Dict{String, Any}`.
+function _boxed_merge(ci, @nospecialize(sig), i::Int, @nospecialize(st))
+    if st isa Core.PhiNode
+        _reference_carried(ci.ssavaluetypes[i]) || return false
+        for k in eachindex(st.values)
+            isassigned(st.values, k) && _boxed_on_store(ci, sig, st.values[k]) && return true
+        end
+    elseif st isa Core.ReturnNode && isdefined(st, :val)
+        _boxed_on_store(ci, sig, st.val) || return false
+        for r in ci.code
+            r isa Core.ReturnNode && isdefined(r, :val) && _reference_carried(_stmt_arg_type(ci, sig, r.val)) && return true
+        end
+    end
+    return false
+end
+
+# Whether `v`, read through `PiNode`s, is a `PhiNode` that boxes one of its incoming values.
+function _holds_boxed_merge(ci, @nospecialize(sig), @nospecialize(v))
+    for _ in 1:8
+        v isa Core.SSAValue || return false
+        st = ci.code[v.id]
+        st isa Core.PiNode || return _boxed_merge(ci, sig, v.id, st)
+        v = st.val
+    end
+    return false
+end
+
 # Does a slot declared `FT` hold a reference? One these rules cannot name is assumed to.
 _reference_slot(@nospecialize(FT)) = !(FT isa Type && Base.allocatedinline(FT))
 
@@ -2204,6 +2242,12 @@ function _scan_ci(
         # out of the checked call un-narrowed passes the box on to a caller that has to dispatch on it.
         if top && !boxing && st isa Core.ReturnNode && isdefined(st, :val) && !dead[i] &&
                 _boxy(_stmt_arg_type(ci, sig, st.val)) && _element_value(ci, sig, st.val, Base.IdSet{Any}())
+            boxing = true
+            isnothing(trace) || push!(trace, (i, st, :boxing))
+        end
+        # A value merged into a reference, or returned as one beside a reference, is boxed on the way
+        # (`_boxed_merge`), in the checked function and in every callee the scan reads.
+        if !boxing && !dead[i] && _boxed_merge(ci, sig, i, st) && !schedstmt(i)
             boxing = true
             isnothing(trace) || push!(trace, (i, st, :boxing))
         end

@@ -454,3 +454,81 @@ end
         @test StrictMode._failed(only(findings(f, T; guarantees = (:noboxing,))))
     end
 end
+
+@testitem "the scan fails an isbits value merged with a loaded element into a reference" begin
+    using StrictMode, StrictModeTest
+    # A value that is `Any` on one path and an `Int` or a `Float64` on another is carried as a
+    # reference, so the isbits path allocates a box for it: 32 bytes per call of `acc_float` on
+    # `Any[1.0, 2.0, 3]`, 16 of `best`. The load of the element itself allocates nothing.
+    function acc_float(x::Vector{Any})
+        s = x[1]
+        for y in x
+            y isa Float64 && (s = y + 1.0)
+        end
+        return s isa Float64
+    end
+    function best(d::Dict{String, Any})
+        b = d["a"]
+        for (k, v) in d
+            v isa Int && (b = v * 2)
+        end
+        return b isa Int
+    end
+    @noinline sinkany(@nospecialize(t)) = t isa Tuple
+    phi_invoke(x::Vector{Any}, n::Int) = sinkany(n > 0 ? x[1] : n)
+    get_default(d::Dict{String, Any}, n::Int) = sinkany(get(d, "a", n))
+    get_default_f(d::Dict{String, Any}, y::Float64) = sinkany(get(d, "a", y * 2))
+    # `get` is compiled for an `Int` default whose value it does not see, and boxes it to return it;
+    # a small integer takes its box from a table at run time, which the code does not show.
+    get_const(d::Dict{String, Any}) = sinkany(get(d, "a", 0))
+    narrow_isa(x::Vector{Any}, n::Int) = (v = n > 0 ? x[1] : n; v isa Int)
+    any_local(c::Bool, n::Int, r::Base.RefValue{Any}) = sinkany(c ? r[] : n)
+    @noinline pick(x::Vector{Any}, n::Int) = n > 0 ? x[1] : n
+    f_pick(x::Vector{Any}, n::Int) = pick(x, n) isa Int
+    @noinline pickd(d::Dict{String, Any}, n::Int) = n > 0 ? d["a"] : n
+    f_pickd(d::Dict{String, Any}, n::Int) = pickd(d, n) isa Int
+    @noinline pickt(x::Vector{Any}, n::Int) = (n > 0 ? x[1] : n, n)
+    f_pickt(x::Vector{Any}, n::Int) = pickt(x, n)[1] isa Int
+    @noinline pickr(r::Base.RefValue{Any}, n::Int) = n > 0 ? r[] : n
+    f_pickr(r::Base.RefValue{Any}, n::Int) = pickr(r, n) isa Int
+    x = Any[1.0, 2.0, 3]
+    acc_float(x)
+    @test @allocated(acc_float(x)) > 0
+    for (f, T) in (
+            (acc_float, (Vector{Any},)), (best, (Dict{String, Any},)), (phi_invoke, (Vector{Any}, Int)),
+            (get_default, (Dict{String, Any}, Int)), (get_default_f, (Dict{String, Any}, Float64)),
+            (f_pick, (Vector{Any}, Int)), (f_pickd, (Dict{String, Any}, Int)), (f_pickt, (Vector{Any}, Int)),
+            (f_pickr, (Base.RefValue{Any}, Int)),
+            (get_const, (Dict{String, Any},)), (narrow_isa, (Vector{Any}, Int)),
+            (any_local, (Bool, Int, Base.RefValue{Any})),
+        )
+        for g in (:noboxing, :noalloc)
+            @test StrictMode._failed(only(findings(f, T; guarantees = (g,))))
+            @test StrictMode._failed(only(proof_findings(f, T; guarantees = (g,))))
+        end
+    end
+end
+
+@testitem "a merge of loaded elements with references and constants boxes nothing" begin
+    using StrictMode, StrictModeTest
+    # Every path of these merges carries a reference that already exists: another element, a `String`,
+    # a constant, a singleton, or a `Bool`, whose box is one of two constants.
+    @noinline sinkany(@nospecialize(t)) = t isa Tuple
+    two_elems(x::Vector{Any}, n::Int) = sinkany(n > 0 ? x[1] : x[2])
+    elem_string(x::Vector{Any}, s::String, n::Int) = sinkany(n > 0 ? x[1] : s)
+    elem_const(x::Vector{Any}, n::Int) = sinkany(n > 0 ? x[1] : 0)
+    elem_bool(x::Vector{Any}, n::Int) = sinkany(n > 0 ? x[1] : n < -3)
+    get_nothing(d::Dict{String, Any}) = sinkany(get(d, "a", nothing))
+    @noinline pick_const(x::Vector{Any}, n::Int) = n > 0 ? x[1] : 0
+    callee_const(x::Vector{Any}, n::Int) = pick_const(x, n) isa Int
+    for (f, T) in (
+            (two_elems, (Vector{Any}, Int)), (elem_string, (Vector{Any}, String, Int)),
+            (elem_const, (Vector{Any}, Int)), (elem_bool, (Vector{Any}, Int)),
+            (get_nothing, (Dict{String, Any},)), (callee_const, (Vector{Any}, Int)),
+        )
+        for g in (:noboxing, :noalloc)
+            @test !StrictMode._failed(only(findings(f, T; guarantees = (g,))))
+            @test !StrictMode._failed(only(proof_findings(f, T; guarantees = (g,))))
+        end
+    end
+end

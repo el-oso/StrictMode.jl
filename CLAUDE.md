@@ -128,7 +128,15 @@ StrictMode/src/
                         constant getfield/tuple/:new and into callee bodies via
                         _returns_element): the top frame RETURNING it un-narrowed is boxing, and
                         under :boxing a `tuple` holding it (_element_tuple, iterate's `(el, i)`)
-                        is not. `abscontainer` is set only by
+                        is not. A VALUE CARRIED AS A REFERENCE is boxed on the way in
+                        (_boxed_merge, every frame, every mode): a PhiNode typed `Any` or abstract
+                        (_reference_carried: not a Union, which keeps its isbits members beside a
+                        tag) boxes each incoming value _boxed_on_store counts, and a ReturnNode
+                        does in a body that returns such a type on another path (`n > 0 ? x[1] : n`,
+                        `get(d, k, default)` with an isbits default; 16 B measured). No element
+                        need be involved: `c ? r[] : n` on a Ref{Any} is the same box. A tuple over
+                        such a PhiNode is not excused by _element_tuple (_holds_boxed_merge).
+                        `abscontainer` is set only by
                         a statement that makes or receives a container, never by one that reads it
                         (_reads_container: getfield, typeassert, memoryrefget, PiNode, PhiNode). `depth`
                         counts levels of BASE only — the package's own helpers are followed to the end,

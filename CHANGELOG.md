@@ -31,6 +31,16 @@ narrowing it to a concrete type (`_element_value` follows it through PiNodes, `t
 last two shapes, since nothing is allocated; the scan reported both before and still does. A
 runtime index into a `Tuple` of `Any` fields is still reported; the proof reports it too.
 
+An isbits value merged with a reference is reported as boxing (`_boxed_merge`). A value that is
+`Any` or abstractly typed on one path and an `Int` or a `Float64` on another is carried as a
+reference, so the isbits path allocates a box: `n > 0 ? x[1] : n`, an `Any` local that starts as an
+element and is reassigned a computed `Float64` in a loop, and `get(d, key, default)` on a
+`Dict{String, Any}` with an isbits `default`, which `get` boxes to return. The rule reads the
+`PhiNode` or the `ReturnNode` and applies the isbits test of a boxing store, so a constant, a
+singleton, a `Bool` and a value that is already a reference are not counted, and a `Union` of
+concrete types, which is carried unboxed, is not either. It holds with no container involved:
+`c ? r[] : n` on a `Ref{Any}` is reported. The proof reports each of these shapes.
+
 ## 0.5.4
 
 ### Fixed: `test_layers`' private-access rule skipped submodules of one package
