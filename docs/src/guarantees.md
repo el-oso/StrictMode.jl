@@ -312,8 +312,9 @@ warning names where it is.
 
 [`@assert_noboxing`](@ref) is the easygoing cousin of `@assert_noalloc`. It objects only to
 allocations that come from type uncertainty: boxing (the runtime-tuple-index trap, a captured
-variable wrapped in a `Core.Box`, or an isbits value stored into a slot of abstract type, such as a
-`Float64` into a `Ref{Any}`) and dynamic dispatch. Honest typed heap allocations are fine.
+variable wrapped in a `Core.Box`, an isbits value stored into a slot of abstract type, such as a
+`Float64` into a `Ref{Any}`, or one merged with a reference into a value typed `Any`) and dynamic
+dispatch. Honest typed heap allocations are fine.
 Use it on a hot path that may allocate a working buffer but must never box.
 
 ```@example guide
@@ -351,6 +352,79 @@ value boxed to be handed over as a reference (a `Float64` stored into a `Vector{
 dynamic calls in the bodies Julia's own compiler produces, because AllocCheck compiles every callee
 for its inferred argument types and Julia does not: a function that only passes a `Function`
 argument along is compiled once for `Function`, and calls through it at run time.
+
+### Reading a container that holds `Any`
+
+A `Vector{Any}`, a `Vector{Real}` and the values of a `Dict{String, Any}` hold references: each
+element is an object that already lives on the heap. Loading one hands back that reference and
+allocates nothing, so a reader that narrows each element with `isa` before using it passes
+`:noboxing`, `:noalloc` and `:typestable`, in both tiers:
+
+```@example guide
+function total(x::Vector{Any})
+    n = 0
+    for y in x
+        if y isa Int
+            n += y
+        elseif y isa String
+            n += ncodeunits(y)
+        elseif y isa Vector{Any}
+            n += total(y)
+        end
+    end
+    return n
+end
+
+@assert_noboxing total(Any[1, "ab", Any[2, 3]])
+```
+
+What such a reader does with an element is still checked:
+
+```julia
+kind(::Int) = 1; kind(::Float64) = 2; kind(::String) = 3; kind(::Nothing) = 4
+
+dispatch_elem(x::Vector{Any}) = kind(x[1])        # four methods: looked up at run time
+store_int!(x::Vector{Any}, n::Int) = (x[1] = n; nothing)   # `n` is boxed to be stored
+return_elem(x::Vector{Any}) = x[1]                # hands the caller a value it has to dispatch on
+
+@assert_noboxing dispatch_elem(Any[1])
+# ┌ Warning: StrictViolation (@noboxing): boxing / dynamic dispatch (value-free IR scan)
+```
+
+All three fail `@assert_noboxing`. So does building such a container, and a `sum` over one, which
+calls `+` on each element at run time. Narrowing a returned element to an abstract type
+(`x[1]::Number`) does not change the verdict; narrowing it to a concrete type does.
+
+A value that is a reference on one path and an isbits value on another is carried as a reference,
+so the isbits path allocates a box. The scan reports that merge as boxing wherever the two paths
+meet:
+
+```julia
+pick(x::Vector{Any}, n::Int) = n > 0 ? x[1] : n          # `n` is boxed to be returned
+
+function last_float(x::Vector{Any})
+    s = x[1]                                             # `s` holds an element …
+    for y in x
+        y isa Float64 && (s = y + 1.0)                   # … or a `Float64` computed here, which is boxed
+    end
+    return s isa Float64
+end
+
+lookup(d::Dict{String, Any}, n::Int) = get(d, "a", n) isa Int   # `get` boxes `n` to return it
+
+@assert_noboxing last_float(Any[1.0, 2.0, 3])
+# ┌ Warning: StrictViolation (@noboxing): boxing / dynamic dispatch (value-free IR scan)
+```
+
+`last_float(Any[1.0, 2.0, 3])` allocates 32 bytes, and `@test_noboxing` fails each of these too.
+The rule needs no container: `c ? r[] : n` with `r::Ref{Any}` and `n::Int` is the same box. A
+constant, a singleton such as `nothing`, a `Bool`, and a value that is already a reference are not
+boxed by a merge, and a `Union` of concrete types (`n > 0 ? "s" : n`) is carried without a box.
+
+The scan is stricter than the proof in two places. Returning an un-narrowed element from the
+checked function allocates nothing, so `@test_noboxing` passes it. Loading from a slot that stores
+an isbits union inline (`Vector{Union{Int, Float64}}`) copies the element out, and the scan reports
+the load while the proof does not.
 
 ## `@assert_typestable` / `@test_typestable` — concrete, stable types
 

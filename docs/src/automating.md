@@ -234,7 +234,7 @@ Each specialization is checked as the method that compiled it. `invoke(f, Tuple{
 compiles the method `f(x, n::Integer)` for `(Int64, Int64)` even when a more specific `f(x, n::Int)`
 answers a call with those types. The sweep then has two rows for the same argument types, and the
 one for the wider method is reported under the signature
-`(Int64, Int64) via invoke of (Any, Integer)`, so each has its own [`key`](@ref). Both tiers read
+`(Int64, Int64) via invoke of (Any, Integer)`, so each has its own [`key`](@ref StrictMode.key). Both tiers read
 that row's body from the specialization itself, never by dispatching its argument types.
 
 A submodule or a package extension is a module of its own: sweep it by name

@@ -222,6 +222,21 @@ RouteParity
 StrictMode.status
 ```
 
+## Process history
+
+A result can depend on what ran earlier in the same process: a workspace created on first use, a
+tuning knob another call moved. `history_report` runs a call, then calls that move such state, then
+the call again, and compares the results bit for bit. `state_branch_report` lists the methods of a
+module with a branch whose condition reads mutable global state the package owns, which is where
+such a dependence can start. The gating form of the first is
+[`test_history_invariant`](@ref StrictModeTest.test_history_invariant).
+
+```@docs
+history_report
+HistoryReport
+state_branch_report
+```
+
 ## Testing
 
 Golden-file regression for numeric kernels: record exact or ULP-tolerant reference outputs and
