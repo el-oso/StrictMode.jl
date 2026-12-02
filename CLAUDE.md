@@ -1169,10 +1169,14 @@ StrictMode/test/
   runtests.jl         — TestItemRunner @run_package_tests; `using StrictModeTest` supplies the proofs
   Project.toml        — no [preferences.StrictMode] block: checks_enabled defaults to true, and this
                         env exercises that default
-  standalone/         — a StrictMode-ONLY environment (deps: StrictMode + Test). The only place the
-                        split's premise can be falsified: every item under test/ runs with the proofs
-                        loaded, so none of them can catch a guarantee that re-acquires a hard
-                        AllocCheck/JET dependency. Run as its own CI step.
+  standalone/         — a StrictMode-ONLY environment (deps: StrictMode + Test). Run with
+                        JULIA_LOAD_PATH="@", so only what it lists directly can load. It asserts
+                        that no AllocCheck, JET, TrimCheck or StrictModeTest module is loaded after
+                        each kind of check runs (Base.loaded_modules, which also holds what
+                        StrictMode pulls in itself; identify_package sees only direct deps and
+                        would pass a backend added to StrictMode's own [deps]), and that a child
+                        process StrictMode starts works with direct deps only. Its own CI step;
+                        locally, run it when a Project.toml or child-process code changes.
   round5_test.jl      — kernel_report / @assert_vectorized (F10–F15, F38)
   kernel_test.jl      — @kernel macro
   *_test.jl           — one file per guarantee
@@ -1237,7 +1241,7 @@ The proof-free premise has its own environment; run it whenever you touch a guar
 
 ```bash
 julia --project=StrictMode/test/standalone -e 'import Pkg; Pkg.instantiate()'
-JULIA_LOAD_PATH="@:@stdlib" julia --project=StrictMode/test/standalone StrictMode/test/standalone/runtests.jl
+JULIA_LOAD_PATH="@" julia --project=StrictMode/test/standalone StrictMode/test/standalone/runtests.jl
 ```
 
 ## Key invariants
@@ -1280,7 +1284,7 @@ JULIA_LOAD_PATH="@:@stdlib" julia --project=StrictMode/test/standalone StrictMod
   `test/options_test.jl` holds the list of macros and their accepted options, and fails when a
   macro gains one without it
 - `@contract`-style macro headers in the sibling TypeContracts package can't be module-qualified (e.g. `@contract Base.AbstractLock` fails to parse — needs `import Base: AbstractLock` first) — worth knowing if you're pairing `@strict_contract`/`@verify_strict` with a foreign type.
-- AllocCheck/JET/TrimCheck are **not dependencies of StrictMode at all** — not even weak ones. They are hard deps of `StrictModeTest`. Never import them from `src/`, and never add them back to `Project.toml`: `test/standalone` exists to fail if you do.
+- AllocCheck/JET/TrimCheck are **not dependencies of StrictMode at all** — not even weak ones. They are hard deps of `StrictModeTest`. Never import them from `src/`, and never add them back to `Project.toml`: `test/standalone` fails if a proof backend is loaded.
 - **Tier selection is the macro name, decided at expansion.** `@assert_noalloc` IS the value-free
   scan; `@test_noalloc` IS the AllocCheck proof. Nothing reads a flag at call time, so no ambient
   state can silently pick the other engine — and a `@test_*` macro can never find its backend

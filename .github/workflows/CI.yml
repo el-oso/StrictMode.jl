@@ -77,10 +77,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mcaenv"
           julia --project="$RUNNER_TEMP/mcaenv" -e 'using Pkg; Pkg.develop(path = "StrictMode"); Pkg.add("LLVM_full_jll")'
           julia --project="$RUNNER_TEMP/mcaenv" StrictMode/test/mca_live_runner.jl
-      # The split's premise, and the ONLY place it can be checked: StrictMode with no
-      # proofs installed. Every item in test/ runs with StrictModeTest loaded, so none of them can
-      # catch a guarantee that has re-acquired a hard AllocCheck/JET/TrimCheck dependency — which
-      # would break StrictMode as a plain [deps] entry in a consumer's Project.toml.
+      # StrictMode with no proof tier installed. Every item in test/ runs with StrictModeTest loaded;
+      # this step asserts that no AllocCheck, JET, TrimCheck or StrictModeTest module is loaded after
+      # each kind of check runs, and that a child process StrictMode starts works with only the
+      # environment's direct dependencies.
       - name: StrictMode standalone — instantiate
         run: julia --project=StrictMode/test/standalone -e 'import Pkg; Pkg.instantiate()'
       # `JULIA_LOAD_PATH` is a step env rather than a shell prefix: Windows runs `run:` under
