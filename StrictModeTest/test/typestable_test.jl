@@ -30,7 +30,9 @@
 end
 
 # Issue #30: on Julia 1.13 JET reports an optimization failure inside Base's scheduler for any target
-# that wakes or yields a task. That report is located in Base and must not fail the target.
+# that wakes or yields a task, and JET 0.13 also reports the run-time dispatch in the scheduler's own
+# error path (`wait_forever` showing a task's error). Those reports are located in Base and must not
+# fail the target.
 @testitem "issue #30: a task-waking target is not failed by Base's scheduler" begin
     using StrictMode, StrictModeTest
     const JET = StrictModeTest.JET
@@ -44,8 +46,10 @@ end
     if VERSION >= v"1.13"
         # The fixture must still reach the Base cycle, or the assertions below prove nothing.
         @test !isempty(raw)
-        @test all(r -> r isa JET.OptimizationFailureReport, raw)
-        @test all(StrictModeTest._is_foreign_opt_failure, raw)
+        bails = filter(r -> r isa JET.OptimizationFailureReport, raw)
+        @test !isempty(bails)
+        @test all(StrictModeTest._is_foreign_opt_failure, bails)
+        @test all(StrictModeTest._is_scheduler_dispatch, filter(r -> !(r isa JET.OptimizationFailureReport), raw))
         # The same cycle, entered from Base itself, is not foreign and still counts.
         @test !isempty(StrictModeTest._opt_reports("probe", yield, ()))
     end
@@ -57,6 +61,26 @@ end
     @test StrictMode._failed(f)
     @test occursin("RuntimeDispatchReport in ", f.reason)
     @test occursin(".dispatch", f.reason)
+
+    # A callable the scheduler is handed is the target's code: a dispatch in it still fails.
+    const LK = ReentrantLock()
+    locked(v::Vector{Any}) = lock(() -> (v[1] + 1)::Int, LK)
+    locked(Any[1])
+    @test any(r -> r isa JET.RuntimeDispatchReport && !StrictModeTest._is_scheduler_dispatch(r), JET.get_reports(JET.report_opt(locked, (Vector{Any},))))
+    g = only(proof_findings(locked, (Vector{Any},); guarantees = (:typestable,)))
+    @test StrictMode._failed(g)
+    @test occursin("RuntimeDispatchReport in ", g.reason)
+
+    # So is a task the target creates. JET follows into the function a task runs from 0.13 on.
+    tasked(v::Vector{Any}) = (t = Task(() -> (v[1] + 1; nothing)); schedule(t); wait(t); 1)
+    tasked(Any[1])
+    traw = JET.get_reports(JET.report_opt(tasked, (Vector{Any},)))
+    @test !any(r -> StrictModeTest._is_scheduler_dispatch(r) && occursin("tasked", string(r.vst[end].linfo)), traw)
+    if pkgversion(JET) >= v"0.13"
+        h = only(proof_findings(tasked, (Vector{Any},); guarantees = (:typestable,)))
+        @test StrictMode._failed(h)
+        @test occursin("RuntimeDispatchReport in ", h.reason)
+    end
 end
 
 # Issue #31: an OptimizationFailureReport located in the target's OWN package says the optimizer

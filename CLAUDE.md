@@ -1089,7 +1089,20 @@ StrictModeTest/       — the PROOF tier, a SEPARATE package, sibling subfolder,
                         the compiler's cache instead of typeinf_code: it holds source for 115 of
                         1945 walked LinearAlgebra bodies and 17 of those differ from a fresh read.
                         _opt_reports (JET,
-                        wrapped in AnalysisError), _trim_validate (TrimCheck), _proof_findings/
+                        wrapped in AnalysisError), which drops three kinds of JET report: one in a
+                        guard's call of its check (_is_guard_report), an optimization failure whose
+                        innermost frame is in another top-level module than the target
+                        (_is_foreign_opt_failure, issue #30), and a RuntimeDispatchReport that is
+                        the scheduler's own (_is_scheduler_dispatch): walking the frames from the
+                        report outward, every frame is in Base or Core until one lies in a
+                        scheduler file (StrictMode._method_in_scheduler), and that frame does not
+                        call one of its own arguments (StrictMode._calls_argument). JET 0.13 follows
+                        into the function a Task runs, so on 1.13 every wait reaches the idle task
+                        the scheduler creates (wait_forever) and the dispatch in its error display
+                        (display_error, show_exception_stack: Base, no scheduler file). A dispatch
+                        in a callable the scheduler was handed, or in a task the target creates,
+                        has a frame outside Base first and is kept.
+                        _trim_validate (TrimCheck), _proof_findings/
                         proof_findings, ignore_barrier/set_ignore_barrier!
                         _trim_validate returns (passed, findings, sites, ORACLE): :patched is the
                         program juliac compiles, verified in one child per gate (_trim_batch!/

@@ -1194,6 +1194,29 @@ function _is_foreign_opt_failure(@nospecialize(rep))
     return inner !== nothing && inner !== _frame_module(rep.vst[1])
 end
 
+# A run-time dispatch JET reports in Base's task, lock or condition code, or in Base code that code
+# calls (`wait_forever` showing a task's error through `display_error`): the scheduler's own, off the
+# target's path, as the scan and `_scheduler_site` read it. The frames are walked from the report
+# outward and must stay in Base until one lies in a scheduler file. A callable the scheduler was
+# handed is its caller's code: the walk ends at a frame outside Base, and where a scheduler frame
+# calls one of its own arguments.
+function _is_scheduler_dispatch(@nospecialize(rep))
+    rep isa JET.RuntimeDispatchReport || return false
+    prev = nothing
+    for fr in Iterators.reverse(rep.vst)
+        mi = fr.linfo
+        mi isa Core.CodeInstance && (mi = mi.def)
+        (mi isa Core.MethodInstance && mi.def isa Method) || return false
+        root = Base.moduleroot(mi.def.module)
+        (root === Base || root === Core) || return false
+        if StrictMode._method_in_scheduler(mi.def)
+            return isnothing(prev) || !StrictMode._calls_argument(mi.specTypes, prev.specTypes)
+        end
+        prev = mi
+    end
+    return false
+end
+
 # The dynamic calls in the body of a frame JET could not optimize, as `MyMod.caller → callee` strings.
 # JET reports dispatch from optimized IR only, so this frame's own body is invisible to it; scanning
 # the unoptimized IR is the only way to cover it. An empty result means the body dispatches nowhere.
@@ -1234,7 +1257,7 @@ end
 # propagating raw from inside JET (see `AnalysisError`).
 function _opt_reports(target::AbstractString, @nospecialize(f), @nospecialize(types::Tuple))
     try
-        return filter(r -> !_is_guard_report(r) && !_is_foreign_opt_failure(r), JET.get_reports(_jet_target(JET.report_opt, f, types)))
+        return filter(r -> !_is_guard_report(r) && !_is_foreign_opt_failure(r) && !_is_scheduler_dispatch(r), JET.get_reports(_jet_target(JET.report_opt, f, types)))
     catch err
         throw(AnalysisError(target, "(" * join(types, ", ") * ")", err))
     end
