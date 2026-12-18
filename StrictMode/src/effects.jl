@@ -1101,7 +1101,9 @@ const _SIGNAL_MEMO_LOCK = ReentrantLock()
 # A body already on this walk contributes nothing a second time, so a result computed below such a
 # cut is the walk's, not the body's own: it omits what the cut body reaches. Memoizing it would hand
 # a later walk, which reaches the body by another route, a verdict with that part missing. The scan
-# therefore counts its cuts, and only a body whose subtree met none is memoized.
+# therefore counts its cuts, and only a body whose subtree met none is memoized. A callee left unread
+# because the walk spent `_SCAN_BODY_BUDGET` is such a cut: how much of the budget was left depends on
+# what the walk read before it, and a smaller walk reads the same body in full.
 _cut_counter() = get!(() -> Ref(0), task_local_storage(), :strictmode_scan_cuts)::Base.RefValue{Int}
 
 # A body is scanned once per context and mode: what it allocates on its throw paths counts only in a
@@ -2357,6 +2359,7 @@ function _scan_ci(
                             mode === :alloc ? (!alloc && !boxing) : !boxing
                         if follows && undecided && length(seen) > _SCAN_BODY_BUDGET[]
                             truncated = true
+                            _cut_counter()[] += 1
                         elseif follows && undecided
                             sub = user ? depth : (depth > 1 ? depth - 1 : -1)
                             cc = callee_caught(i)

@@ -43,6 +43,37 @@ end
     end
 end
 
+@testitem "a verdict does not depend on a larger scan that ran out of budget" begin
+    using StrictMode
+    @noinline f1(x::Float64) = x * 1.5 + 1.0
+    @noinline f2(x::Float64) = x * 2.5 + 1.0
+    @noinline f3(x::Float64) = x * 3.5 + 1.0
+    @noinline f4(x::Float64) = x * 4.5 + 1.0
+    @noinline s3(x::Float64) = x / 7.0
+    @noinline s2(x::Float64) = s3(x) / 3.0
+    @noinline s1(x::Float64) = s2(x) - 1.0
+    @noinline small(x::Float64) = s1(x) + 2.0
+    big(x::Float64) = f1(x) + f2(x) + f3(x) + f4(x) + small(x)
+    code(f, g) = only(StrictMode.findings(f, (Float64,); guarantees = (g,))).code
+
+    old = StrictMode._SCAN_BODY_BUDGET[]
+    try
+        # `small` reaches 4 bodies and `big` 9, so each budget cuts `big` at another depth of the
+        # chain below `small`, which it shares, and never cuts `small`.
+        for budget in 4:7, g in (:noalloc, :noboxing)
+            StrictMode._SCAN_BODY_BUDGET[] = budget
+            StrictMode.clear_cache!()
+            @test code(big, g) === :SM0207
+            for f in (small, s1, s2)
+                @test !StrictMode._failed(only(StrictMode.findings(f, (Float64,); guarantees = (g,))))
+            end
+        end
+    finally
+        StrictMode._SCAN_BODY_BUDGET[] = old
+        StrictMode.clear_cache!()
+    end
+end
+
 @testitem "a Ref handed to a ccall through unsafe_convert stays on the stack" begin
     using StrictMode
     store!(x::Float64, p::Ptr{Float64}) = (unsafe_store!(p, x); nothing)
