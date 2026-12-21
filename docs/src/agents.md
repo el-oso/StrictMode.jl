@@ -37,7 +37,7 @@ tool that gates is not. To gate, add `StrictModeTest` to the test environment an
 and TrimCheck and throw a `StrictViolation` collecting every failure.
 
 ```bash
-# report — for an agent's edit→check→fix loop
+# report — one run in a new process, for a script or a hook
 julia --project -e 'using MyPkg, StrictMode; print(format_findings(audit(MyPkg); format = :json))'
 
 # gate — for CI
@@ -51,6 +51,37 @@ julia --project=test -e 'using MyPkg, StrictMode, StrictModeTest; test_compiled(
   (functions or name `Symbol`s), e.g. `audit(MyPkg; sweep = true, exempt = [:_plan_helper])`.
 - `format_findings(fs; format)` renders `:json`, `:jsonlines`, `:github`, or `:text`.
 - [`nfailures`](@ref)`(fs)` gives the count programmatically.
+
+## In a session that stays open
+
+Run `audit` in a Julia process that stays open between edits, not in a new `julia -e` for each check:
+a new process loads the package and compiles the analysis again every time. An agent gets such a
+session from an MCP server that evaluates Julia code, for example
+[JuliaMCP](https://github.com/julia-vscode/JuliaMCP.jl) (`julia_create_session`, then
+`julia_eval_code`). StrictMode needs no server of its own, because `audit` has to run where the
+package is already loaded. A REPL with Revise works the same way.
+
+```julia
+# once per session
+using MyPkg, StrictMode
+assert_enabled()                              # with checks off, an audit checks nothing
+workload() = MyPkg.kernel!(zeros(8), 2.0)     # calls the code to check, with concrete arguments
+workload()
+audit_changed(MyPkg; sweep = true)            # the starting point
+
+# after each edit
+workload()
+d = audit_changed(MyPkg; sweep = true)
+print(format_findings(d.introduced; only_failures = true))
+```
+
+**Run the workload again after every edit.** A sweep checks compiled specializations, and an edited
+method has none until it is called. Without the call, the sweep leaves the edited method out, and
+`audit_changed` lists its earlier findings as `fixed`. When nothing at all is compiled, `audit` warns
+`no compiled method specializations matched`; read that warning as "not checked", never as clean.
+
+A new process is still the right choice for CI, for a hook, and after changing `checks_enabled`,
+which is fixed when the package precompiles.
 
 ## A baseline of accepted findings
 

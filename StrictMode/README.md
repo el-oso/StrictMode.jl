@@ -75,8 +75,10 @@ taking effect straight away.
 
 ## Some agentic integration
 
-It provides a rudimentary `audit()` check that is friendlier to agents. A better MCP will be added
-in the future. With `using Revise`, `StrictMode.watch()` re-checks as you edit.
+`audit()` returns its findings as data, for an agent to filter. Run it in a Julia session that stays
+open, such as one from [JuliaMCP](https://github.com/julia-vscode/JuliaMCP.jl): see
+[Agentic feedback](https://el-oso.github.io/StrictMode.jl/dev/agents). With `using Revise`,
+`StrictMode.watch()` re-checks as you edit.
 
 ## Documentation
 
