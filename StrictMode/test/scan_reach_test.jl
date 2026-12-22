@@ -43,6 +43,25 @@ end
     end
 end
 
+@testitem "a chain of calls too long to follow is not established, in a task too" begin
+    using StrictMode
+    # The scan recurses once per call level, and a task has a smaller stack than the main one.
+    module LongChain
+    @noinline g0(x::Float64) = x + 1.0
+    for i in 1:1200
+        @eval @noinline $(Symbol(:g, i))(x::Float64) = $(Symbol(:g, i - 1))(x) + 1.0
+    end
+    end
+    @test StrictMode._SCAN_BODY_BUDGET[] > 1200      # so it is the nesting that cuts the scan
+    StrictMode.clear_cache!()
+    code(f) = only(StrictMode.findings(f, (Float64,); guarantees = (:noalloc,))).code
+    @test fetch(@async code(LongChain.g1200)) === :SM0207
+    @test code(LongChain.g1200) === :SM0207
+    # The part of the same chain that is within the limit has its own verdict.
+    @test !StrictMode._failed(only(StrictMode.findings(LongChain.g900, (Float64,); guarantees = (:noalloc,))))
+    @test iszero(StrictMode._scan_nesting()[])
+end
+
 @testitem "a verdict does not depend on a larger scan that ran out of budget" begin
     using StrictMode
     @noinline f1(x::Float64) = x * 1.5 + 1.0

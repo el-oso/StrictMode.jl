@@ -47,7 +47,8 @@ function _truncated_fail(g::Symbol, target, sig; gates::Bool = _guarantee_gates(
     _fail(
         g, target,
         "not established: the value-free scan found nothing, but did not read the whole call tree " *
-            "below this call (a body it could not read, or more than $(_SCAN_BODY_BUDGET[]) bodies)";
+            "below this call (a body it could not read, more than $(_SCAN_BODY_BUDGET[]) bodies, or calls " *
+            "nested more than $(_SCAN_NESTING_LIMIT) deep)";
         gates
     )
     return true

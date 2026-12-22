@@ -140,7 +140,9 @@ StrictMode/src/
                         a statement that makes or receives a container, never by one that reads it
                         (_reads_container: getfield, typeassert, memoryrefget, PiNode, PhiNode). `depth`
                         counts levels of BASE only — the package's own helpers are followed to the end,
-                        bounded by _SCAN_BODY_BUDGET, and a scan that read less than the whole tree is
+                        bounded by _SCAN_BODY_BUDGET (5000 bodies) and _SCAN_NESTING_LIMIT (1000 call
+                        levels: the scan recurses per level, and a longer chain overflows the
+                        stack), and a scan that read less than the whole tree is
                         `truncated`, which findings report as :fail SM0207, never :pass. A callee result
                         is memoized only when its subtree met no cut (_cut_counter): a result computed
                         below a cut is the walk's, not the body's, and made verdicts order-dependent.

@@ -128,7 +128,8 @@ _mkfinding(
 _truncated_finding(md, fn, sg, g, sig; tier::Symbol = :report) = StrictFinding(
     md, fn, sg, g, :fail, sig.file, sig.line,
     "not established: the value-free scan found nothing, but did not read the whole call tree " *
-        "below this call (a body it could not read, or more than $(_SCAN_BODY_BUDGET[]) bodies)",
+        "below this call (a body it could not read, more than $(_SCAN_BODY_BUDGET[]) bodies, or calls " *
+        "nested more than $(_SCAN_NESTING_LIMIT) deep)",
     "check a smaller part of the call, or prove it with StrictModeTest (`@test_noalloc`)", tier,
     _code(:truncated, nothing)
 )

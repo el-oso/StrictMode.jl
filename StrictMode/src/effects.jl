@@ -494,8 +494,16 @@ end
 # `StrictMode._FAST_ALLOC_DEPTH[] = 3`.
 const _FAST_ALLOC_DEPTH = Ref(2)
 
-# The most bodies one scan reads. A call graph larger than this leaves the verdict `truncated`.
-const _SCAN_BODY_BUDGET = Ref(1000)
+# The most bodies one scan reads. A call graph larger than this leaves the verdict `truncated`. A body
+# counts once per specialization, mode and caught context, so a driver that reaches a few hundred
+# methods of its own package can need well over a thousand. A cut result is not memoized and is
+# computed again for every caller, so a budget that cuts often costs more than one that does not.
+const _SCAN_BODY_BUDGET = Ref(5000)
+
+# The deepest chain of calls one scan follows; a longer one is `truncated` too. The scan recurses once
+# per call level, so this is what keeps it within the stack: a chain as long as the body budget
+# overflows it.
+const _SCAN_NESTING_LIMIT = 1000
 
 # Base's task, lock and condition code. Its run-time dispatch is the scheduler's own, off the call's
 # hot path, and AllocCheck reports none there, so a callee reached only through it is not boxing.
@@ -1106,6 +1114,9 @@ const _SIGNAL_MEMO_LOCK = ReentrantLock()
 # what the walk read before it, and a smaller walk reads the same body in full.
 _cut_counter() = get!(() -> Ref(0), task_local_storage(), :strictmode_scan_cuts)::Base.RefValue{Int}
 
+# How many bodies the running scan is inside of, for `_SCAN_NESTING_LIMIT`.
+_scan_nesting() = get!(() -> Ref(0), task_local_storage(), :strictmode_scan_nesting)::Base.RefValue{Int}
+
 # A body is scanned once per context and mode: what it allocates on its throw paths counts only in a
 # caught context (`_skip_mask`), and a body below an exempt callee is also read for boxing alone, so
 # the walk records and memoizes each separately.
@@ -1124,7 +1135,13 @@ function _signals_by_type(@nospecialize(sig), depth::Int, seen::Base.IdSet{Any},
     memo === nothing || return memo
     cuts = _cut_counter()
     before = cuts[]
-    r = _signals_by_type_uncached(sig, depth, seen, mode, caught)
+    nesting = _scan_nesting()
+    nesting[] += 1
+    r = try
+        _signals_by_type_uncached(sig, depth, seen, mode, caught)
+    finally
+        nesting[] -= 1
+    end
     cuts[] == before || return r
     @lock _SIGNAL_MEMO_LOCK get!(Dict{Tuple{Int, UInt64, Symbol, Any}, Tuple{Bool, Bool, Bool, Any, Bool, Bool, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Bool}}, _SIGNAL_MEMO, sig)[key] = r
     return r
@@ -2357,7 +2374,8 @@ function _scan_ci(
                         # dictionary lookup.
                         undecided = mode === :full ? (!alloc || !boxing || !dictlookup) :
                             mode === :alloc ? (!alloc && !boxing) : !boxing
-                        if follows && undecided && length(seen) > _SCAN_BODY_BUDGET[]
+                        if follows && undecided &&
+                                (length(seen) > _SCAN_BODY_BUDGET[] || _scan_nesting()[] >= _SCAN_NESTING_LIMIT)
                             truncated = true
                             _cut_counter()[] += 1
                         elseif follows && undecided
