@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.26
+
+### Fixed: a small function was reported "not established" after a larger one was scanned
+
+The allocation scan reads a limited number of function bodies for one signature, and reports SM0207
+("not established") when it reaches that limit. It keeps the result for each body it read, so that
+other signatures can reuse it. A result cut short by the limit was kept too, and a smaller function
+that shares such a body then took the incomplete result as its own and failed `:noalloc` or
+`:noboxing` with SM0207, although its own tree was well within the limit. Whether that happened
+depended on the order of the scans. Incomplete results are no longer kept, so a verdict does not
+depend on what was scanned before.
+
 ## 0.5.25
 
 ### Fixed: the scan failed every reader of a `Dict{String, Any}` or `Vector{Any}`
