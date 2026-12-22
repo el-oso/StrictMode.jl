@@ -52,8 +52,10 @@
     # So the guard asks for the spill directly rather than for a flag believed to imply one; a flag
     # proxy was already wrong once. CI runs the suite a second time with coverage off and bounds at
     # auto, which is the pass where these items are expected to run.
+    # It asks for spills inside a loop, the ones the guarantee counts: a function can also save vector
+    # registers outside every loop, as the Windows calling convention requires of xmm6 to xmm15.
     spills_observable() =
-        StrictMode.spill_report(spilly_accum_kernel!, KERNEL_TYPES).vec_spills > 0
+        StrictMode.spill_report(spilly_accum_kernel!, KERNEL_TYPES).loop_spills > 0
 end
 
 @testitem "@assert_no_spill passes on a register-clean kernel" setup = [NoSpillFixtures] begin
@@ -87,11 +89,11 @@ end
     # the gate must agree with each other in both — three sources that could disagree, which is the
     # point of asserting them together rather than skipping where the kernel does not spill.
     if NoSpillFixtures.spills_observable()
-        @test StrictMode.spill_report(spilly_accum_kernel!, types).vec_spills > 0
+        @test StrictMode.spill_report(spilly_accum_kernel!, types).loop_spills > 0
         @test only(findings(spilly_accum_kernel!, types; guarantees = (:no_spill,))).status === :fail
         @test_throws StrictViolation test_signatures([(spilly_accum_kernel!, types)]; guarantees = (:no_spill,))
     else
-        @test iszero(StrictMode.spill_report(spilly_accum_kernel!, types).vec_spills)
+        @test iszero(StrictMode.spill_report(spilly_accum_kernel!, types).loop_spills)
         @test only(findings(spilly_accum_kernel!, types; guarantees = (:no_spill,))).status === :pass
         @test test_signatures([(spilly_accum_kernel!, types)]; guarantees = (:no_spill,)) isa
             Vector{StrictMode.StrictFinding}
