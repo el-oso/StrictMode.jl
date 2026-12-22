@@ -867,3 +867,29 @@ end
     # A callee scanned in a caught context first is still judged on its own afterwards.
     @test !StrictMode._alloc_signals(middle, (Int,)).alloc
 end
+
+@testitem "a bounds check that @inbounds removed is not a caught throw" begin
+    using StrictMode
+    # `get` indexes a `Dict`'s slots under `@inbounds`. The typed body still holds each check and the
+    # `BoundsError` behind it; the compiled code holds neither, unless the process forces the checks.
+    lookup(d, s) = (get(d, s, ""); nothing)
+    @noinline caught_lookup(d, s) = try; lookup(d, s); true; catch; false; end
+    @noinline caught_unchecked(v::Vector{Int}, i::Int) = try @inbounds v[i] catch; 0 end
+    # The opposite cases: a check that is compiled, and a callee that boxes on the path that runs.
+    @noinline caught_index(v::Vector{Int}, i::Int) = try v[i] catch; 0 end
+    @noinline boxes(r::Base.RefValue{Any}, i::Int) = (r[] = i; nothing)
+    @noinline caught_boxing(r::Base.RefValue{Any}, i::Int) = try; boxes(r, i); true; catch; false; end
+    failed(f, tt, g) = StrictMode._failed(only(StrictMode.findings(f, tt; guarantees = (g,))))
+    forced = Base.JLOptions().check_bounds == 1
+    # On 1.12 the checks of `get` lie inside `memoryrefnew`, with no `BoundsError` in the typed body.
+    @test failed(caught_lookup, (Dict{String, String}, String), :noboxing) == (forced && VERSION >= v"1.13-")
+    @test failed(caught_unchecked, (Vector{Int}, Int), :noboxing) == forced
+    @test failed(caught_unchecked, (Vector{Int}, Int), :noalloc) == forced
+    @test failed(caught_index, (Vector{Int}, Int), :noalloc)
+    @test failed(caught_boxing, (Base.RefValue{Any}, Int), :noboxing)
+    @test failed(caught_boxing, (Base.RefValue{Any}, Int), :noalloc)
+    # What a call does, hit or miss: nothing is allocated, so no `BoundsError` was built.
+    bytes(d, s) = (caught_lookup(d, s); @allocated caught_lookup(d, s))
+    d = Dict("a" => "b")
+    @test iszero(bytes(d, "a")) && iszero(bytes(d, "zz"))
+end

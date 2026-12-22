@@ -39,8 +39,8 @@ keep a program from reading the wrong memory, racing, or failing on a branch no 
 
 A check that could not finish never passes. A scan that read only part of the code reports SM0207,
 "not established"; it reads up to 5000 function bodies below one call, and follows calls nested up to
-1000 deep. An analysis that errored reports the error as a failure. A scan that could not
-follow a callee reports that callee as undecided.
+1000 deep, or fewer on a task created with a small stack. An analysis that errored reports the error
+as a failure. A scan that could not follow a callee reports that callee as undecided.
 
 A signature that always throws or never returns does not pass either. Its inferred return type is
 `Union{}`, so no path returns and there is nothing for a guarantee to check: that is an error

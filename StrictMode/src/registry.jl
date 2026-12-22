@@ -691,37 +691,36 @@ function _scoped_exemptions()
     return v
 end
 
-# An exemption covers the declaring module's own code only: the function it owns, or its method of a
-# function it extends. Matched by name alone, one module's exemption of `build_q` silenced the checks
-# on every other module's `build_q`. One declared outside any module matches by name. `types` is a
-# signature, one `Method`, or `nothing` for the whole function, which a function another module owns
-# has covered only when every method of it is the declaring module's: the sweeps drop a function the
-# coarse question excuses, with every method another module wrote for it.
+# An exemption covers the declaring module's own code only: the methods written in it, of a function
+# it owns or of one it extends. A method another module adds to its function is that module's code,
+# here as where the scan meets it as a callee (`_mi_exemption`). Matched by name alone, one module's
+# exemption of `build_q` would silence the checks on every other module's `build_q`. One declared
+# outside any module matches by name. `types` is a signature, one `Method`, or `nothing` for the whole
+# function, which is covered for its owner, and for another module only when every method of it is
+# that module's: the sweeps drop a function the coarse question excuses, with every method another
+# module wrote for it.
 function _exempt_in(store::Union{Nothing, Module}, e::Exemption, @nospecialize(f), @nospecialize(types))
     mod = something(e.mod, store, Some(nothing))
     isnothing(mod) && return true
-    root = mod
+    m = types isa Method ? types : isnothing(types) ? nothing : try
+        _which(f, Tuple{types...})
+    catch
+        nothing
+    end
+    isnothing(m) || return m.module === mod
     owner = try
         parentmodule(f isa Type ? f : f isa _Spec ? _ftype(_spec_callee(f)) : _ftype(f))
     catch
         nothing
     end
-    owner === root && return true
-    types isa Method && return types.module === root
-    if isnothing(types)
-        ms = try
-            methods(f)
-        catch
-            Method[]
-        end
-        return !isempty(ms) && all(m -> m.module === root, ms)
-    end
-    m = try
-        _which(f, Tuple{types...})
+    owner === mod && return true
+    isnothing(types) || return false
+    ms = try
+        methods(f)
     catch
-        nothing
+        Method[]
     end
-    return !isnothing(m) && m.module === root
+    return !isempty(ms) && all(m -> m.module === mod, ms)
 end
 
 function _exempt!(
@@ -861,6 +860,18 @@ function _run_and_report(fs::Vector{StrictFinding}, kind::Symbol, target, fail::
     return fs
 end
 
+# Whether a declaration of `f` at `types` is moot: the function is opted out of everything, and the
+# method the declaration names is one that covers, not one another module added.
+function _exempt_declared(@nospecialize(f), @nospecialize(types))
+    _is_exempt(f) || return false
+    m = try
+        _which(f, Tuple{types...})
+    catch
+        nothing
+    end
+    return isnothing(m) || _is_exempt(f, m)
+end
+
 # The registry as `(f, types, guarantees)` items, with exempted functions dropped. `guarantees`
 # overrides each entry's own setting when given. `StrictModeTest.test_registered` re-runs exactly
 # this list against the proofs, so both tiers agree on what "registered" means.
@@ -882,7 +893,7 @@ function _registry_items(guarantees = nothing; modules = nothing)
     items = Any[
         (f, types, isnothing(guarantees) ? meta.guarantees : guarantees)
             for ((f, types), meta) in decls
-            if !_is_exempt(f) && (isnothing(names) || _mod_sym(f, types) in names)
+            if !_exempt_declared(f, types) && (isnothing(names) || _mod_sym(f, types) in names)
     ]
     seen = Set{Tuple{UInt, UInt}}(_decl_key(f, types) for (f, types) in keys(decls))
     for (m, meta) in method_declarations()

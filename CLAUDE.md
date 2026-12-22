@@ -141,11 +141,17 @@ StrictMode/src/
                         (_reads_container: getfield, typeassert, memoryrefget, PiNode, PhiNode). `depth`
                         counts levels of BASE only — the package's own helpers are followed to the end,
                         bounded by _SCAN_BODY_BUDGET (5000 bodies) and _SCAN_NESTING_LIMIT (1000 call
-                        levels: the scan recurses per level, and a longer chain overflows the
-                        stack), and a scan that read less than the whole tree is
+                        levels: the scan recurses per level) and _SCAN_STACK_MARGIN (the stack a
+                        scan keeps free on its task, read by _stack_left: do NOT catch a stack
+                        overflow instead, Julia raises it again in the innermost handler without
+                        end), and a scan that read less than the whole tree is
                         `truncated`, which findings report as :fail SM0207, never :pass. A callee result
                         is memoized only when its subtree met no cut (_cut_counter): a result computed
                         below a cut is the walk's, not the body's, and made verdicts order-dependent.
+                        A memo entry carries its height in call levels, and one that reaches past the
+                        nesting limit from here is walked again, for the same reason. A cut for want
+                        of stack describes the task that asked, so nothing stores a result made while
+                        _STACK_CUTS moved, the findings cache included.
                         INFERENCE runs under _ScanInterpreter with a code cache of its own
                         (_SCAN_CODE_CACHE): the compiler's native cache is serialized into a consumer's
                         package image, so reading bodies through it put native code for every body the
@@ -348,7 +354,10 @@ StrictMode/src/
                         itself — never jumps). An in-place triangular ldiv! inlines
                         `b === b ? b : copyto!(b, b)`; LLVM folds it, and the dead copy's unalias
                         allocation would otherwise fail a body AllocCheck proves clean. Two
-                        DIFFERENT arguments compared keep both sides: identity is a value fact
+                        DIFFERENT arguments compared keep both sides: identity is a value fact.
+                        The checked side of a `goto if not` on Expr(:boundscheck, false), what
+                        @inbounds leaves, is unreachable too (_bounds_check_off), as codegen has it:
+                        not under --check-bounds=yes, and under =no for every check
   scheduling.jl       — @assert_vectorized, @assert_effects, @assert_no_scalar_loops,
                         @assert_no_spill, kernel_report/KernelReport, register_report/RegisterReport,
                         spill_report/SpillReport, descend, _CACHE_BYTES. :vectorized, KernelReport.vectorized
@@ -590,7 +599,8 @@ StrictMode/src/
                         a free T; a closure is not asked), and _decl_key keys on the
                         callable's TYPE, so a declaration made on an instance stamps those rows; an
                         exemption of such a function excuses only the declaring module's methods
-                        (_exempt_in, asked per method by _is_exempt(f, m)). A submodule's or an
+                        (_exempt_in, asked per method by _is_exempt(f, m); it goes by the module a
+                        method is WRITTEN in, not by the function's owner). A submodule's or an
                         extension's methods are in the census but only in THAT module's sweep, so
                         a method gets one row, under the exemptions of the module that wrote it;
                         the registered scope (_registry_items modules=, _registered_findings_in,

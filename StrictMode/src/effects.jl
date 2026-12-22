@@ -501,9 +501,32 @@ const _FAST_ALLOC_DEPTH = Ref(2)
 const _SCAN_BODY_BUDGET = Ref(5000)
 
 # The deepest chain of calls one scan follows; a longer one is `truncated` too. The scan recurses once
-# per call level, so this is what keeps it within the stack: a chain as long as the body budget
-# overflows it.
+# per call level, and this many levels fit the default task stack.
 const _SCAN_NESTING_LIMIT = 1000
+
+# The stack a scan keeps free on the task it runs on: with less left it follows no further callee, and
+# the result is `truncated`. Running out cannot be handled instead. Julia raises the overflow in the
+# innermost `try`, whose handler has no stack to run on and overflows again, without end. The margin
+# covers what one level uses below the check (reading a body, inferring it, compiling a first call):
+# whole first scans of short call trees measured at most 205 KiB.
+const _SCAN_STACK_MARGIN = 1 << 20
+
+# How many times a scan was cut for want of stack. Such a result describes the task that asked, not
+# the call, so nothing keeps it: `_alloc_signals` and `findings` store a result only when this did
+# not move while it was made.
+const _STACK_CUTS = Threads.Atomic{Int}(0)
+
+# The bytes between the stack pointer and the low end of the running task's stack, guard pages
+# included.
+function _stack_left()
+    sp, lo, unused = Ref(C_NULL), Ref(C_NULL), Ref(C_NULL)
+    ccall(
+        :jl_active_task_stack, Cvoid, (Any, Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}}),
+        current_task(), sp, unused, lo, unused
+    )
+    return Int(sp[] - lo[])
+end
+_stack_short() = _stack_left() < _SCAN_STACK_MARGIN && (Threads.atomic_add!(_STACK_CUTS, 1); true)
 
 # Base's task, lock and condition code. Its run-time dispatch is the scheduler's own, off the call's
 # hot path, and AllocCheck reports none there, so a callee reached only through it is not boxing.
@@ -595,7 +618,9 @@ function _alloc_signals(
         isnothing(bysig) ? nothing : get(bysig, key, nothing)
     end
     isnothing(memo) || return memo
+    cuts = _STACK_CUTS[]
     r = _alloc_signals_uncached(f, types, sig, depth, mode)
+    _STACK_CUTS[] == cuts || return r
     @lock _SIGNAL_MEMO_LOCK get!(
         Dict{Tuple{Int, UInt64, Symbol}, _AllocSignals}, _TOP_SIGNAL_MEMO, sig
     )[key] = r
@@ -704,6 +729,7 @@ function _all_news_nonescaping(@nospecialize(key))
     v = try
         _compute_all_news_nonescaping(key)
     catch err
+        _rethrow_overflow(err)
         # `false` is the conservative answer — it only declines to suppress a finding — which is why
         # this failing is invisible in a verdict. Say it once: when the compiler renamed its
         # inlining pass, this threw on every call and the escape analysis stopped running at all,
@@ -906,12 +932,27 @@ function _reflexive_egal(code::Vector{Any}, @nospecialize(c))
     return (a isa Core.SSAValue || a isa Core.Argument) && a == b
 end
 
+# Is statement `c` a bounds check that the compiled code leaves out? Codegen folds
+# `Expr(:boundscheck, false)`, what `@inbounds` makes of a check, to `false`, and every check under
+# `--check-bounds=no`; under `--check-bounds=yes` it compiles every check, `@inbounds` or not.
+function _bounds_check_off(code::Vector{Any}, @nospecialize(c))
+    c isa Core.SSAValue && 1 <= c.id <= length(code) || return false
+    st = code[c.id]
+    Meta.isexpr(st, :boundscheck) || return false
+    forced = Base.JLOptions().check_bounds
+    return forced == 2 || (forced == 0 && length(st.args) == 1 && st.args[1] === false)
+end
+
 # Statements no execution reaches from the entry, reading a `goto … if not` whose condition is
 # `x === x` as never jumping. Inlining a callee that takes the same value twice leaves exactly that
 # guard: a triangular `ldiv!(U, b)` forwards to `_ldiv!(b, U, b)` and inlines to
 # `b === b ? b : copyto!(b, b)`, and the copy, whose unaliasing allocates, never runs. The optimizer keeps the comparison and LLVM folds it, so AllocCheck sees
-# no copy; without this the scan counts code that cannot execute. Every other branch keeps both
-# successors, so the mask only removes a path that egal's reflexivity rules out.
+# no copy; without this the scan counts code that cannot execute.
+#
+# A bounds check that `@inbounds` reached is the other guard read: the checked side of
+# `goto … if not $(Expr(:boundscheck, false))` is not compiled (`_bounds_check_off`), so the
+# `BoundsError` built there is not on any path a call runs, caught or not. Every other branch keeps
+# both successors.
 function _unreachable_mask(code::Vector{Any})
     n = length(code)
     reached = falses(n)
@@ -927,7 +968,7 @@ function _unreachable_mask(code::Vector{Any})
             push!(work, st.label)
         elseif st isa Core.GotoIfNot
             _reflexive_egal(code, st.cond) || push!(work, st.dest)
-            push!(work, i + 1)
+            _bounds_check_off(code, st.cond) || push!(work, i + 1)
         elseif Meta.isexpr(st, :gotoifnot)
             t = st.args[2]
             t isa Integer && push!(work, t)
@@ -1103,7 +1144,12 @@ end
 # Identity-keyed on the signature type: concrete signature DataTypes are interned by the runtime
 # (structurally equal ⇒ ===), and `hash(::DataType)` walks the whole type — on deeply-nested
 # kernel signatures that hashing alone cost more than the scan (profiled: ~half the runtime).
-const _SIGNAL_MEMO = IdDict{Any, Dict{Tuple{Int, UInt64, Symbol, Any}, Tuple{Bool, Bool, Bool, Any, Bool, Bool, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Bool}}}()
+# One body's results, by what the walk was reading it for, each with how many call levels it spans.
+const _SignalsByContext = Dict{
+    Tuple{Int, UInt64, Symbol, Any},
+    Tuple{Tuple{Bool, Bool, Bool, Any, Bool, Bool, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Bool}, Int},
+}
+const _SIGNAL_MEMO = IdDict{Any, _SignalsByContext}()
 const _SIGNAL_MEMO_LOCK = ReentrantLock()
 
 # A body already on this walk contributes nothing a second time, so a result computed below such a
@@ -1114,8 +1160,10 @@ const _SIGNAL_MEMO_LOCK = ReentrantLock()
 # what the walk read before it, and a smaller walk reads the same body in full.
 _cut_counter() = get!(() -> Ref(0), task_local_storage(), :strictmode_scan_cuts)::Base.RefValue{Int}
 
-# How many bodies the running scan is inside of, for `_SCAN_NESTING_LIMIT`.
+# How many bodies the running scan is inside of, for `_SCAN_NESTING_LIMIT`, and the most it has been
+# inside of since the innermost of them was entered.
 _scan_nesting() = get!(() -> Ref(0), task_local_storage(), :strictmode_scan_nesting)::Base.RefValue{Int}
+_scan_deepest() = get!(() -> Ref(0), task_local_storage(), :strictmode_scan_deepest)::Base.RefValue{Int}
 
 # A body is scanned once per context and mode: what it allocates on its throw paths counts only in a
 # caught context (`_skip_mask`), and a body below an exempt callee is also read for boxing alone, so
@@ -1132,18 +1180,27 @@ function _signals_by_type(@nospecialize(sig), depth::Int, seen::Base.IdSet{Any},
         bysig = get(_SIGNAL_MEMO, sig, nothing)
         bysig === nothing ? nothing : get(bysig, key, nothing)
     end
-    memo === nothing || return memo
+    nesting, deepest = _scan_nesting(), _scan_deepest()
+    # A memoized result carries how many levels below the body it was read from. One that reaches past
+    # `_SCAN_NESTING_LIMIT` from here is walked again and cut there, so that the verdict does not depend
+    # on whether a smaller scan ran first.
+    if memo !== nothing && nesting[] + 1 + memo[2] <= _SCAN_NESTING_LIMIT
+        deepest[] = max(deepest[], nesting[] + 1 + memo[2])
+        return memo[1]
+    end
     cuts = _cut_counter()
     before = cuts[]
-    nesting = _scan_nesting()
-    nesting[] += 1
-    r = try
-        _signals_by_type_uncached(sig, depth, seen, mode, caught)
+    outer = deepest[]
+    level = nesting[] += 1
+    deepest[] = level
+    r, height = try
+        (_signals_by_type_uncached(sig, depth, seen, mode, caught), deepest[] - level)
     finally
         nesting[] -= 1
+        deepest[] = max(outer, deepest[])
     end
     cuts[] == before || return r
-    @lock _SIGNAL_MEMO_LOCK get!(Dict{Tuple{Int, UInt64, Symbol, Any}, Tuple{Bool, Bool, Bool, Any, Bool, Bool, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Bool}}, _SIGNAL_MEMO, sig)[key] = r
+    @lock _SIGNAL_MEMO_LOCK get!(_SignalsByContext, _SIGNAL_MEMO, sig)[key] = (r, height)
     return r
 end
 
@@ -1155,6 +1212,11 @@ end
 # A body is taken from where it already exists, and inferred only when it exists nowhere: the
 # compiler's own record first, then what the scan's inference kept while it inferred a caller.
 const _BODY_MEMO = IdDict{Any, Tuple{_ReadStamp, Any}}()
+
+# A body that cannot be read makes the walk incomplete, and the walk goes on. A stack that has run out
+# is not a property of the body, and the memos must not keep the body as unreadable: the error goes
+# to the caller. The scan stops short of it (`_SCAN_STACK_MARGIN`).
+_rethrow_overflow(err) = err isa StackOverflowError ? rethrow() : nothing
 
 function _typed_body(@nospecialize(key))
     world = Base.get_world_counter()
@@ -1171,7 +1233,8 @@ function _typed_body(@nospecialize(key))
     if isnothing(ci)
         cts = try
             _code_typed_of(key; optimize = true)
-        catch
+        catch err
+            _rethrow_overflow(err)
             Any[]
         end
         ci = isempty(cts) ? nothing : first(cts[1])
@@ -1182,7 +1245,8 @@ function _typed_body(@nospecialize(key))
     if !isnothing(ci) && !_has_inlining_info(ci) && _runs_handed_callable(key)
         src = try
             _code_typed_of(key; optimize = true, debuginfo = :source)
-        catch
+        catch err
+            _rethrow_overflow(err)
             Any[]
         end
         isempty(src) || (ci = first(src[1]))
@@ -1206,7 +1270,8 @@ function _infer_body(mi::Core.MethodInstance, world::UInt)
     interp = _ScanInterpreter(world)
     try
         Base.invoke_interp_compiler(interp, :typeinf_type, interp, mi)
-    catch
+    catch err
+        _rethrow_overflow(err)
         return nothing
     finally
         _keep_sources(interp)
@@ -1219,13 +1284,15 @@ end
 function _sig_instance(@nospecialize(sig), world::UInt)
     m = try
         Base._which(sig; raise = false, world)
-    catch
+    catch err
+        _rethrow_overflow(err)
         nothing
     end
     isnothing(m) && return nothing
     mi = try
         Base.specialize_method(m)
-    catch
+    catch err
+        _rethrow_overflow(err)
         nothing
     end
     return mi isa Core.MethodInstance ? mi : nothing
@@ -1274,7 +1341,8 @@ function _key_method(@nospecialize(key))
     key isa Core.MethodInstance && return key.def isa Method ? key.def : nothing
     m = try
         Base._which(key; raise = false)
-    catch
+    catch err
+        _rethrow_overflow(err)
         nothing
     end
     return isnothing(m) ? nothing : m.method
@@ -1956,7 +2024,8 @@ function _handed_code(@nospecialize(sig))
             if !isnothing(ci) && !_has_inlining_info(ci)
                 src = try
                     _code_typed_of(s; optimize = true, debuginfo = :source)
-                catch
+                catch err
+                    _rethrow_overflow(err)
                     Any[]
                 end
                 ci = isempty(src) ? nothing : first(src[1])
@@ -2375,7 +2444,7 @@ function _scan_ci(
                         undecided = mode === :full ? (!alloc || !boxing || !dictlookup) :
                             mode === :alloc ? (!alloc && !boxing) : !boxing
                         if follows && undecided &&
-                                (length(seen) > _SCAN_BODY_BUDGET[] || _scan_nesting()[] >= _SCAN_NESTING_LIMIT)
+                                (length(seen) > _SCAN_BODY_BUDGET[] || _scan_nesting()[] >= _SCAN_NESTING_LIMIT || _stack_short())
                             truncated = true
                             _cut_counter()[] += 1
                         elseif follows && undecided

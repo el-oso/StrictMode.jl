@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: a scan on a task with a small stack did not end
+
+The allocation scan recurses once per call level. On a task created with a small stack a long chain
+of calls overflowed it, and the scan then raised stack overflows without end. The scan now measures
+the stack that is left on the task. When too little is left it follows no further call and reports
+SM0207 ("not established"). Such a result is not kept, so the same check on a task with more stack
+gives its own answer.
+
+### Fixed: a chain of more than 1000 calls could pass after a part of it was scanned
+
+A result kept for a function did not record how many call levels are below it. A chain nested deeper
+than the limit was reported as SM0207 when it was scanned first, and got another verdict when a
+shorter part of it was scanned before. A kept result now carries its depth, so the verdict does not
+depend on the order of the scans.
+
+### Fixed: an exemption covered a method that another module added
+
+A module's exemption of its own function also excused the methods that other modules wrote for that
+function, when such a method was checked itself. An exemption covers only the methods written in the
+module that declared it. The same holds between a package and its submodules: a method that a
+submodule writes for a function of the root module needs an exemption in the submodule.
+
+### Fixed: a bounds check that `@inbounds` removed was reported as a caught throw
+
+A throw that a `catch` handles is not an error path, so the scan counts what it allocates. It also
+counted the `BoundsError` of a check that `@inbounds` removes from the compiled code, so on
+Julia 1.13 a `try` around a `Dict` lookup failed `:noboxing`. The scan now leaves such a check out,
+except under `--check-bounds=yes`, where Julia compiles it.
+
 ## 0.5.27
 
 ### Changed: the allocation scan reads up to 5000 function bodies

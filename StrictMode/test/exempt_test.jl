@@ -808,3 +808,36 @@ end
     end
     StrictMode.clear_declarations!()
 end
+
+@testitem "an exemption does not cover a method another module adds" begin
+    using StrictMode
+    module Owns
+    using StrictMode
+    @noinline grow(n::Int) = zeros(n)
+    end
+    module Adds
+    import ..Owns
+    struct Mine; n::Int; end
+    @noinline Owns.grow(m::Mine) = zeros(m.n)
+    caller(m::Mine) = length(Owns.grow(m))
+    end
+    own_caller(n::Int) = length(Owns.grow(n))
+    failed(f, tt) = StrictMode._failed(only(findings(f, tt; guarantees = (:noalloc,))))
+
+    StrictMode.clear_declarations!()
+    @test failed(Owns.grow, (Int,)) && failed(Owns.grow, (Adds.Mine,))
+    StrictMode._exempt!(:grow, Owns)
+    # The owner's method, checked itself or met as a callee.
+    @test StrictMode._is_exempt(Owns.grow, (Int,), :noalloc)
+    @test !failed(own_caller, (Int,))
+    # The other module's method: judged both ways.
+    @test !StrictMode._is_exempt(Owns.grow, (Adds.Mine,), :noalloc)
+    @test failed(Adds.caller, (Adds.Mine,))
+    ms = methods(Owns.grow)
+    @test [StrictMode._is_exempt(Owns.grow, m) for m in ms] == [m.module === Owns for m in ms]
+    # A declaration of it stays; one of the owner's exempt method is moot.
+    StrictMode.register_strict!(Owns.grow, (Adds.Mine,); guarantees = (:noalloc,))
+    StrictMode.register_strict!(Owns.grow, (Int,); guarantees = (:noalloc,))
+    @test [i[2] for i in StrictMode._registry_items() if i[1] === Owns.grow] == [(Adds.Mine,)]
+    StrictMode.clear_declarations!()
+end

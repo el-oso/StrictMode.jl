@@ -43,7 +43,7 @@ end
     end
 end
 
-@testitem "a chain of calls too long to follow is not established, in a task too" begin
+@testitem "a chain of calls too long to follow is not established, whatever was scanned before" begin
     using StrictMode
     # The scan recurses once per call level, and a task has a smaller stack than the main one.
     module LongChain
@@ -53,13 +53,55 @@ end
     end
     end
     @test StrictMode._SCAN_BODY_BUDGET[] > 1200      # so it is the nesting that cuts the scan
-    StrictMode.clear_cache!()
     code(f) = only(StrictMode.findings(f, (Float64,); guarantees = (:noalloc,))).code
+    clean(f) = !StrictMode._failed(only(StrictMode.findings(f, (Float64,); guarantees = (:noalloc,))))
+
+    StrictMode.clear_cache!()
     @test fetch(@async code(LongChain.g1200)) === :SM0207
+    StrictMode.clear_cache!()
     @test code(LongChain.g1200) === :SM0207
-    # The part of the same chain that is within the limit has its own verdict.
-    @test !StrictMode._failed(only(StrictMode.findings(LongChain.g900, (Float64,); guarantees = (:noalloc,))))
     @test iszero(StrictMode._scan_nesting()[])
+
+    # The part of the chain that is within the limit has its own verdict, and its kept result does
+    # not carry a longer chain past the limit.
+    StrictMode.clear_cache!()
+    @test clean(LongChain.g900)
+    @test clean(LongChain.g950)
+    @test code(LongChain.g1200) === :SM0207
+    @test clean(LongChain.g950)
+end
+
+@testitem "a scan on a task with little stack is not established, and is not kept" begin
+    using StrictMode
+    # In a process of its own, ended from here if it does not end: a scan that runs out of stack
+    # does not come back.
+    script = """
+    using StrictMode
+    module LongChain
+    @noinline g0(x::Float64) = x + 1.0
+    for i in 1:900
+        @eval @noinline \$(Symbol(:g, i))(x::Float64) = \$(Symbol(:g, i - 1))(x) + 1.0
+    end
+    end
+    verdict(f) = (r = only(StrictMode.findings(f, (Float64,); guarantees = (:noalloc,))); StrictMode._failed(r) ? r.code : :clean)
+    small(kib) = fetch(schedule(Task(() -> verdict(LongChain.g900), kib * 1024)))
+    println("ROOM ", StrictMode._stack_left() > StrictMode._SCAN_STACK_MARGIN)
+    # Less stack than the margin, then enough for part of the chain: cut both times.
+    println("SMALL ", small(768), " ", small(2048))
+    # With room, the same call has its own verdict; that one is kept, and needs no stack to give again.
+    println("AFTER ", verdict(LongChain.g900), " ", small(768))
+    """
+    cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e $script`
+    out, err = IOBuffer(), IOBuffer()
+    proc = run(pipeline(ignorestatus(cmd); stdout = out, stderr = err); wait = false)
+    ended = timedwait(() -> process_exited(proc), 300.0) === :ok
+    ended || kill(proc, Base.SIGKILL)
+    out, err = String(take!(out)), String(take!(err))
+    @test ended
+    @test !occursin("stack overflow", err) || (println(last(err, 2000)); false)
+    @test occursin("ROOM true", out) || (println(out, last(err, 2000)); false)
+    @test occursin("SMALL SM0207 SM0207", out)
+    @test occursin("AFTER clean clean", out)
 end
 
 @testitem "a verdict does not depend on a larger scan that ran out of budget" begin

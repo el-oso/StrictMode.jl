@@ -154,7 +154,8 @@ method; in a block it is an error, as for a single definition.
 
 A single definition, `@strict_exempt plan(n::Int) = collect(1:n)`, exempts the method it writes and
 no other: its own signature is recorded, so a separate `plan(n::Integer)` elsewhere in the module is
-still checked. The name form, `@strict_exempt plan`, exempts every method of the function.
+still checked. The name form, `@strict_exempt plan`, exempts every method the
+module wrote for the function; a method another module adds is still checked.
 
 A guarantee named before the subject narrows the exemption. The subject is the **last** positional
 argument, which is what keeps `@strict_exempt :foo` meaning the function `foo`.

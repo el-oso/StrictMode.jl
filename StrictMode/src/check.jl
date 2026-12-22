@@ -128,8 +128,8 @@ _mkfinding(
 _truncated_finding(md, fn, sg, g, sig; tier::Symbol = :report) = StrictFinding(
     md, fn, sg, g, :fail, sig.file, sig.line,
     "not established: the value-free scan found nothing, but did not read the whole call tree " *
-        "below this call (a body it could not read, more than $(_SCAN_BODY_BUDGET[]) bodies, or calls " *
-        "nested more than $(_SCAN_NESTING_LIMIT) deep)",
+        "below this call (a body it could not read, more than $(_SCAN_BODY_BUDGET[]) bodies, calls " *
+        "nested more than $(_SCAN_NESTING_LIMIT) deep, or too little stack left on the task that asked)",
     "check a smaller part of the call, or prove it with StrictModeTest (`@test_noalloc`)", tier,
     _code(:truncated, nothing)
 )
@@ -297,8 +297,10 @@ function findings(
     world = Base.get_world_counter()
     loaded = _loaded_count()
     tasks = _TASK_BODY_READS[]
+    cuts = _STACK_CUTS[]
     fs = _findings_uncached(f, types, guarantees)
-    if !isnothing(key)
+    # A scan cut for want of stack says nothing a task with more room should be told (`_STACK_CUTS`).
+    if !isnothing(key) && _STACK_CUTS[] == cuts
         # A verdict that read a task body has nothing to watch for an edit there (`_TASK_BODY_READS`).
         watched = _TASK_BODY_READS[] == tasks ? _watch_instances(f, types) : Core.CodeInstance[]
         @lock _CACHE_LOCK begin
