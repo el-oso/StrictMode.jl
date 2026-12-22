@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.27
+
+### Changed: the allocation scan reads up to 5000 function bodies
+
+The scan stopped after 1000 bodies and reported SM0207 ("not established"). A body counts once per
+specialization and context, so an ordinary driver of a large package passes 1000. The limit is now
+5000. In a package where the old limit cut many scans the sweep became faster (621 s to 384 s),
+because a result cut by the limit is not kept and is computed again for every caller.
+
+The scan also stops at a chain of calls nested more than 1000 deep, and reports SM0207 for it. The
+scan recurses once per call level, and a chain as long as the new limit overflows the stack.
+
+### Fixed: `test_exemptions` judged another package's exemption
+
+`test_exemptions(B)` read the exemptions of every loaded package and matched them by function name
+alone, so an exemption that package A declared for its own function was reported as stale for a
+function of the same name in B. An exemption is now judged only on the methods it can excuse, which
+are those of the module that declared it.
+
+### Fixed: an exemption of a constructor's keyword body depended on how the body was reached
+
+Julia names the body of a constructor with keywords `_`. An exemption for `:_` excused that body
+when a scan met it as a callee, and not when the body was checked itself. The name of the type and
+`:_` now both cover the body in both cases.
+
 ## 0.5.26
 
 ### Fixed: a small function was reported "not established" after a larger one was scanned
