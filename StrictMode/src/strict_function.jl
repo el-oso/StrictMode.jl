@@ -694,7 +694,7 @@ function _exempt_included(
     ms, _ = module_methods(mod; include_exempt = true)
     for m in ms
         m.primary_world > since || continue
-        name = _demangle(m.name)
+        name = _method_label(m)
         types = try
             _method_exempt_types(m)
         catch err

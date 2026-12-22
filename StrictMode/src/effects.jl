@@ -2489,7 +2489,7 @@ end
 # The name of the function `mi` calls, when an exemption in scope covers `:noalloc` for it at the
 # types it is called with; `nothing` otherwise.
 _mi_exempt_name(mi::Core.MethodInstance) =
-    (e = _mi_exemption(mi); isnothing(e) ? nothing : _demangle(mi.def.name))
+    (e = _mi_exemption(mi); isnothing(e) ? nothing : _method_label(mi.def::Method))
 
 # The exemption that covers `:noalloc` for the method `mi` is a specialization of, at the types
 # it is called with. One declared in a module is matched on that module as well as the name: a
@@ -2500,7 +2500,7 @@ function _mi_exemption(mi::Core.MethodInstance; declared_in_module::Bool = false
     mi.def isa Method || return nothing
     es = _noalloc_exemptions()
     isempty(es) && return nothing
-    name = _demangle(mi.def.name)
+    names = _exempt_names(mi.def)
     ps = mi.specTypes.parameters
     types = length(ps) > 1 ? Tuple(ps[2:end]) : ()
     root = Base.moduleroot(mi.def.module)
@@ -2514,7 +2514,7 @@ function _mi_exemption(mi::Core.MethodInstance; declared_in_module::Bool = false
         end
         # The specialization is named by its MethodInstance, as a `_Spec` names it, so an exemption
         # that names another method of the function does not cover it.
-        _covers(e, name, _Spec(mi), types, :noalloc) && return e
+        _covers(e, names, _Spec(mi), types, :noalloc) && return e
     end
     return nothing
 end

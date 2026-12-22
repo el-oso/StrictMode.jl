@@ -310,9 +310,9 @@ cannot be judged and is reported as such.
 """
 function test_exemptions(mod::Module; only = nothing)
     out = StrictMode.StrictFinding[]
-    for e in StrictMode.exemptions()
+    for (store, e) in StrictMode._scoped_exemptions()
         _name_hit(only, e.func) || continue
-        for (f, tt) in _exempt_signatures(mod, e)
+        for (f, tt) in _exempt_signatures(mod, store, e)
             gs = isnothing(e.guarantees) ? StrictMode._DEFAULT_POLICY : e.guarantees
             sg = StrictMode._sig_string(f, tt)
             fs = try
@@ -356,18 +356,21 @@ _name_hit(spec, name::Symbol) =
     name in Set{Symbol}(x isa Symbol ? x : nameof(x) for x in spec)
 
 # The signatures an exemption should be judged on: the one it names, once, for the method that
-# signature selects, or every concrete signature the function has compiled.
-function _exempt_signatures(mod::Module, e::StrictMode.Exemption)
+# signature selects, or every concrete signature the function has compiled. `store` is the package
+# the exemption was recorded in. Only methods the exemption covers count, so one that another module
+# declared is not judged on this module's function of the same name.
+function _exempt_signatures(mod::Module, store::Union{Nothing, Module}, e::StrictMode.Exemption)
     out = Tuple{Any, Tuple}[]
     ms, _ = StrictMode.module_methods(mod; include_exempt = true)   # the subject IS the exempt code
     for m in ms
-        StrictMode._demangle(m.name) === e.func || continue
+        e.func in StrictMode._exempt_names(m) || continue
         ft = StrictMode._method_function(m)
         f = try
             ft.instance
         catch
             continue
         end
+        StrictMode._exempt_in(store, e, f, m) || continue
         if isnothing(e.types)
             append!(out, StrictMode._method_entries(m, f))
         elseif StrictMode._exemption_method(e, m.sig) === m

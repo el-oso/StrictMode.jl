@@ -764,3 +764,47 @@ end
     @test StrictMode._is_exempt(M.pair)
     StrictMode.clear_declarations!()
 end
+
+@testitem "an exemption covers a constructor's keyword body, checked itself or met as a callee" begin
+    using StrictMode
+    # Julia names the keyword body of a constructor `_`. It answers to the type's name and to `_`,
+    # whichever way a check reaches it.
+    source = quote
+        struct Opts{T}
+            v::Vector{T}
+            Opts{T}(v::Vector{T}, ::Nothing) where {T} = new{T}(v)
+        end
+        @noinline Opts{T}(; n::Int = 3) where {T} = Opts{T}(fill(one(T), n), nothing)
+        caller(n::Int) = length(Opts{Float64}(; n).v)
+    end
+    build(name) = (m = Module(name); foreach(x -> Core.eval(m, x), source.args); m)
+    function body(m)
+        rows = Tuple{Any, Any}[]
+        StrictMode._module_specializations(m) do f, tt
+            f isa Function && StrictMode._callable_name(f) === :Opts && push!(rows, (f, Tuple(tt)))
+        end
+        return only(rows)
+    end
+    callee(m) = only(findings(m.caller, (Int,); guarantees = (:noalloc,)))
+    item(b) = StrictMode._is_exempt(b..., :noalloc)
+
+    StrictMode.clear_declarations!()
+    plain = build(:KwPlain)
+    @test Base.invokelatest(plain.caller, 4) == 4
+    @test StrictMode._failed(callee(plain))
+    plainbody = body(plain)
+    @test !item(plainbody)
+
+    for name in (:Opts, :_)
+        m = build(Symbol(:KwNamed, name))
+        @test Base.invokelatest(m.caller, 4) == 4
+        mbody = body(m)
+        StrictMode._exempt!(name, m; guarantees = (:noalloc,))
+        @test !StrictMode._failed(callee(m))
+        @test item(mbody)
+        # Another module's exemption covers nothing here.
+        @test StrictMode._failed(callee(plain))
+        @test !item(plainbody)
+    end
+    StrictMode.clear_declarations!()
+end

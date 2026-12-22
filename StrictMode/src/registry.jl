@@ -557,8 +557,8 @@ const STRICT_EXEMPT = Exemption[]
 # that signature. It covers a body of that method whose argument types are within the signature,
 # and nothing else. A specialization of a wider method compiled through `invoke` for the same
 # argument types is another method's body, so it stays judged.
-function _covers(e::Exemption, name::Symbol, @nospecialize(f), @nospecialize(types), g::Union{Nothing, Symbol})
-    e.func === name || return false
+function _covers(e::Exemption, names::NTuple{2, Symbol}, @nospecialize(f), @nospecialize(types), g::Union{Nothing, Symbol})
+    e.func in names || return false
     isnothing(e.guarantees) || isnothing(g) || g in e.guarantees || return false
     (isnothing(e.types) || isnothing(types)) && return true
     types isa Method && return _exemption_method(e, types.sig) === types
@@ -592,10 +592,10 @@ _names_whole(e::Exemption, m::Method) =
 # claimed. One that excuses every guarantee for the whole of a method answers yes for that method,
 # and for the function when it answers yes for every method of it.
 function _is_exempt(@nospecialize(f), at::Union{Nothing, Method} = nothing)
-    name = _demangle(_callable_name(f))
+    names = _exempt_names(f)
     by_method = false
     for (mod, e) in _scoped_exemptions()
-        (e.func === name && isnothing(e.guarantees)) || continue
+        (e.func in names && isnothing(e.guarantees)) || continue
         if isnothing(e.types)
             _exempt_in(mod, e, f, at) && return true
         elseif at isa Method
@@ -668,9 +668,9 @@ _exempt_defined!(mod::Module, @nospecialize(fv), name::Symbol; kwargs...) =
 
 # The precise question a verdict asks: is THIS signature opted out of THIS guarantee?
 function _is_exempt(@nospecialize(f), @nospecialize(types), g::Union{Nothing, Symbol})
-    name = _demangle(_callable_name(f))
+    names = _exempt_names(f)
     for (mod, e) in _scoped_exemptions()
-        _covers(e, name, f, types, g) && _exempt_in(mod, e, f, types) && return true
+        _covers(e, names, f, types, g) && _exempt_in(mod, e, f, types) && return true
     end
     return false
 end
@@ -845,9 +845,9 @@ function _split_exempt(@nospecialize(f), @nospecialize(types), gs)
 end
 
 function _matching_exemption(@nospecialize(f), @nospecialize(types), g::Symbol)
-    name = _demangle(_callable_name(f))
+    names = _exempt_names(f)
     for (mod, e) in _scoped_exemptions()
-        _covers(e, name, f, types, g) && _exempt_in(mod, e, f, types) && return e
+        _covers(e, names, f, types, g) && _exempt_in(mod, e, f, types) && return e
     end
     return nothing
 end
@@ -1439,6 +1439,18 @@ function _method_label(m::Method)
     n === :_ || return n
     F = _method_function(m)
     return !isnothing(F) && isdefined(F, :instance) ? _demangle(_callable_name(F.instance)) : n
+end
+
+# The names an exemption may use for a callable or a method: the one it answers to, and the one Julia
+# gave it. They differ for the keyword body of a constructor or of a callable object, which Julia
+# names `_`: an exemption of the type covers it, and so does one of `:_`, for every such body in the
+# declaring module. Every reader of an exemption asks here, so a body is covered the same whether it
+# is checked itself or met as a callee.
+_exempt_names(m::Method) = (_method_label(m), _demangle(m.name))
+function _exempt_names(@nospecialize(f))
+    f isa _Spec && return _exempt_names(_spec_callee(f))
+    name = _demangle(_callable_name(f))
+    return (name, f isa Function ? _demangle(nameof(f)) : name)
 end
 
 _type_name(T::Type) = (U = Base.unwrap_unionall(T); U isa DataType ? nameof(U) : Symbol(string(T)))

@@ -304,6 +304,43 @@ end
     @test occursin("no longer needed", only(f for f in fs if f.func == "spare").reason)
 end
 
+@testitem "test_exemptions judges an exemption in the module that declared it" begin
+    using StrictMode, StrictModeTest
+    module ExA
+    using StrictMode
+    clean(x::Float64) = x * 2.0
+    @strict_exempt :noalloc :clean reason = "declared by ExA"
+    @strict_exempt :noalloc :_ reason = "declared by ExA"
+    end
+    module ExB
+    using StrictMode
+    clean(x::Float64) = x * 3.0
+    struct Opts{T}
+        a::T
+        b::T
+    end
+    Opts{T}(; a = one(T), b = one(T)) where {T} = Opts{T}(a, b)
+    end
+    module ExC
+    using StrictMode
+    struct Opts{T}
+        a::T
+        b::T
+    end
+    Opts{T}(; a = one(T), b = one(T)) where {T} = Opts{T}(a, b)
+    @strict_exempt :noalloc :Opts reason = "declared by ExC"
+    end
+    ExA.clean(1.0); ExB.clean(1.0); ExB.Opts{Float64}(; a = 2.0); ExC.Opts{Float64}(; a = 2.0)
+
+    # The declaring module is told about its own function.
+    @test "clean" in [f.func for f in test_exemptions(ExA)]
+    # ExB declares nothing, so there is nothing to report on its functions of the same names.
+    @test isempty(test_exemptions(ExB))
+    # An exemption of a type covers the keyword body of its constructor, so it is judged there too.
+    fs = test_exemptions(ExC)
+    @test any(f -> startswith(f.signature, "(Float64, Float64, Type{") && occursin("no longer needed", f.reason), fs)
+end
+
 @testitem "a method declaration is proved at its compiled rows" begin
     using StrictMode, StrictModeTest
     module MProof
