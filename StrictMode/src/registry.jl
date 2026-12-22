@@ -703,9 +703,9 @@ function _exempt_in(store::Union{Nothing, Module}, e::Exemption, @nospecialize(f
     mod = something(e.mod, store, Some(nothing))
     isnothing(mod) && return true
     m = types isa Method ? types : isnothing(types) ? nothing : try
-        _which(f, Tuple{types...})
+            _which(f, Tuple{types...})
     catch
-        nothing
+            nothing
     end
     isnothing(m) || return m.module === mod
     owner = try

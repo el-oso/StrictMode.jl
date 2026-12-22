@@ -142,7 +142,8 @@ StrictMode/src/
                         counts levels of BASE only — the package's own helpers are followed to the end,
                         bounded by _SCAN_BODY_BUDGET (5000 bodies) and _SCAN_NESTING_LIMIT (1000 call
                         levels: the scan recurses per level) and _SCAN_STACK_MARGIN (the stack a
-                        scan keeps free on its task, read by _stack_left: do NOT catch a stack
+                        scan keeps free on its task, read by _stack_left, on Windows from
+                        VirtualQuery: the runtime's low end is wrong there. Do NOT catch a stack
                         overflow instead, Julia raises it again in the innermost handler without
                         end), and a scan that read less than the whole tree is
                         `truncated`, which findings report as :fail SM0207, never :pass. A callee result

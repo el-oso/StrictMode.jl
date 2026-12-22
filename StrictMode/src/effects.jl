@@ -517,14 +517,31 @@ const _SCAN_STACK_MARGIN = 1 << 20
 const _STACK_CUTS = Threads.Atomic{Int}(0)
 
 # The bytes between the stack pointer and the low end of the running task's stack, guard pages
-# included.
+# included. Negative if the runtime gives an end the pointer is already below, which reads as no
+# stack left.
 function _stack_left()
     sp, lo, unused = Ref(C_NULL), Ref(C_NULL), Ref(C_NULL)
     ccall(
         :jl_active_task_stack, Cvoid, (Any, Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}}),
         current_task(), sp, unused, lo, unused
     )
-    return Int(sp[] - lo[])
+    return Int(sp[]) - Int(@static Sys.iswindows() ? _stack_low(sp[]) : lo[])
+end
+
+# Windows commits a thread's stack as it grows, and the runtime takes the low end of a thread's own
+# stack from the part committed when Julia started. The low end is where the reservation that holds
+# the stack pointer begins, for a thread's stack and for one Julia allocated for a task alike. It is
+# the second word of the `MEMORY_BASIC_INFORMATION` that `VirtualQuery` fills in. Where the query
+# fails, the pointer itself: no stack left.
+@static if Sys.iswindows()
+    function _stack_low(sp::Ptr{Cvoid})
+        info = Ref{NTuple{8, UInt}}()
+        n = ccall(
+            (:VirtualQuery, "kernel32"), Csize_t, (Ptr{Cvoid}, Ptr{NTuple{8, UInt}}, Csize_t),
+            sp, info, sizeof(NTuple{8, UInt})
+        )
+        return iszero(n) ? sp : Ptr{Cvoid}(info[][2])
+    end
 end
 _stack_short() = _stack_left() < _SCAN_STACK_MARGIN && (Threads.atomic_add!(_STACK_CUTS, 1); true)
 
