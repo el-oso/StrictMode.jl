@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.28
 
 ### Fixed: a scan on a task with a small stack did not end
 
