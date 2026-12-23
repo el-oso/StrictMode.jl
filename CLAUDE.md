@@ -279,7 +279,10 @@ StrictMode/src/
                         memoryrefnew (_bounds_checked_ref: ref/Int/Bool arguments, so only its check
                         can throw) as a BoundsError; the scan also counts such a call that may throw
                         as an allocation where _returns_for(context, BoundsError)). A callee in a
-                        T context reads its own throws the same way. StrictModeTest's
+                        T context reads its own throws the same way. A call of a Base method given only
+                        data of Base's own (_only_base_data) cannot raise a T defined outside Base
+                        (_cannot_raise): it is no way to the handler, and _callee_context reads
+                        its body in context false (the proof's class :sealed). StrictModeTest's
                         _body_classes/_caught_sites/_walk_body use the same functions. A callee exempt from
                         :noalloc has its allocation AND its boxing excused in :alloc/:full mode (a
                         box is an allocation); :boxing mode, which :noboxing reads, excuses nothing.

@@ -1817,3 +1817,74 @@ end
     @test any(fr -> startswith(string(fr.file), "./") || startswith(string(fr.file), ".\\"), site.backtrace)
     @test StrictModeTest._scheduler_site((; backtrace = map(win, site.backtrace)))
 end
+
+@testitem "Base code given only Base's data cannot raise another package's exception" begin
+    using StrictMode, StrictModeTest
+    module Sealed
+    struct NG <: Exception
+        msg::String
+    end
+    struct Item
+        n::Int
+    end
+    Base.string(x::Item) = x.n < 0 ? throw(NG("negative")) : "item"
+    macro typed(T, call)
+        return esc(
+            quote
+                try
+                    $call
+                    return true
+                catch err
+                    err isa $T || rethrow()
+                    return false
+                end
+            end
+        )
+    end
+    # Base builds the text of an error of its own (a regex that fails, a number out of range), and
+    # so does the package. None of them is on the way to an `NG`.
+    @noinline match_or_throw(s::String) = (occursin(r"a+b", s) || throw(NG("no match")); nothing)
+    @noinline own_text(n::Int) = (n < 0 && error("bad number: $n"); n == 3 && throw(NG("three")); nothing)
+    @noinline logs(x::BigFloat) = (iszero(log(x)) && throw(NG("one")); nothing)
+    regex(s::String) = @typed NG match_or_throw(s)
+    number(n::Int) = @typed NG own_text(n)
+    # Raises no `NG` at all, so nothing it allocates is on a path that returns.
+    @noinline no_ng(n::Int) = (n < 0 && error("bad number: $n"); nothing)
+    never(n::Int) = @typed NG no_ng(n)
+    big(x::BigFloat) = @typed NG logs(x)
+    # Failing controls. The text of the `NG` itself:
+    @noinline ng_text(n::Int) = (n < 0 && throw(NG("bad number: $n")); nothing)
+    caught_text(n::Int) = @typed NG ng_text(n)
+    # Text built on the way to returning:
+    @noinline text(n::Int) = (n == 3 && throw(NG("three")); string("number ", n, ' ', 1.5); nothing)
+    live_text(n::Int) = @typed NG text(n)
+    # A handler for the error the text belongs to:
+    base_type(n::Int) = @typed ErrorException own_text(n)
+    # A Base call that runs the package's code, and one handed a value of any type:
+    @noinline runs_own(n::Int) = (n < 0 && error(Base.print_to_string("bad ", Item(n))); nothing)
+    own_code(n::Int) = @typed NG runs_own(n)
+    @noinline runs_any(r::Base.RefValue{Any}, n::Int) = (n < 0 && error(string("bad ", r[])); nothing)
+    any_value(r::Base.RefValue{Any}, n::Int) = @typed NG runs_any(r, n)
+    end
+    S = Sealed
+    @test S.regex("aab") && !S.regex("x") && S.number(1) && !S.number(3) && !S.caught_text(-1)
+    failed(f, tt, g) = (
+        scan = StrictMode._failed(only(StrictMode.findings(f, tt; guarantees = (g,)))),
+        proof = StrictMode._failed(only(StrictModeTest._proof_findings(f, tt, (g,)))),
+    )
+    clean, fails = (scan = false, proof = false), (scan = true, proof = true)
+    @test failed(S.regex, (String,), :noboxing) == clean
+    @test failed(S.number, (Int,), :noboxing) == clean
+    @test failed(S.never, (Int,), :noalloc) == clean
+    @test failed(S.number, (Int,), :noalloc) == fails      # the `NG` it raises is built and caught
+    @test failed(S.big, (BigFloat,), :noboxing) == failed(S.logs, (BigFloat,), :noboxing)
+    @test failed(S.caught_text, (Int,), :noalloc) == fails
+    @test failed(S.live_text, (Int,), :noalloc) == fails
+    @test failed(S.base_type, (Int,), :noalloc) == fails
+    @test failed(S.own_code, (Int,), :noalloc) == fails
+    @test failed(S.any_value, (Base.RefValue{Any}, Int), :noalloc) == fails
+
+    only_base(T) = StrictMode._only_base_data(T)
+    @test all(only_base, (Int, String, BigFloat, Regex, Dict{String, Int}, Vector{Tuple{Int, Symbol}}, Type{Int}, typeof(log)))
+    @test !any(only_base, (Any, Real, Vector{Any}, Task, Channel{Int}, Base.RefValue{Any}, Module, Type{S.Item}, S.Item, Vector{S.Item}, DataType))
+end

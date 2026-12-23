@@ -31,6 +31,16 @@ counted the `BoundsError` of a check that `@inbounds` removes from the compiled 
 Julia 1.13 a `try` around a `Dict` lookup failed `:noboxing`. The scan now leaves such a check out,
 except under `--check-bounds=yes`, where Julia compiles it.
 
+### Fixed: the text of an error in Base was reported below a `catch` for a type of your own
+
+Below `catch err; err isa MyError || rethrow()` only a `MyError` returns normally, so the way to any
+other error is still an error path. The scan and the proof both counted the call that builds the text
+of such an error, because that call might raise a `MyError` itself. A function that used a regex or
+`log(::BigFloat)` below such a `catch` failed `:noboxing`. A call of a Base method that is given only
+data of Base's own types is now taken not to raise an exception type that a package defines. A call
+that is given a function, a type or a value of a package, or a value of an abstract type, is judged
+as before.
+
 ## 0.5.27
 
 ### Changed: the allocation scan reads up to 5000 function bodies

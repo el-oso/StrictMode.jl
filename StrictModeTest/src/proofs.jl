@@ -210,7 +210,9 @@ const _THROW_ONLY_RUNTIME = (
 # caught by that try. A backtrace AllocCheck cut short ("multiple call sites") is judged on the groups
 # it has. A try region whose handler returns only for a type `T` (`StrictMode._handler_filter`) keeps
 # the site only when no group inside it is on the way to a throw known to be no `T`: each group inside
-# is judged in that caught context (`StrictMode._join_caught`), as the scan reads those bodies.
+# is judged in that caught context (`StrictMode._join_caught`), as the scan reads those bodies. A call
+# that cannot raise a `T` (`:sealed`) ends that context for the groups inside it: their error paths end
+# the call, and what they do on the way to returning still counts.
 # A site on the way to a bounds check's `BoundsError` (`_bounds_error_site`) that no enclosing handler
 # returns for is on an error path.
 function _caught_sites(extra)
@@ -233,6 +235,7 @@ function _caught_sites(extra)
         end
         ctx = false
         inhandler = false
+        sealed = false
         inner = nothing
         built = a isa AllocCheck.AllocationSite && a.type isa Type ? a.type : nothing
         for (k, (mi, g, c)) in Iterators.reverse(pairs(groups))
@@ -242,13 +245,16 @@ function _caught_sites(extra)
             if cls === :caught
                 ctx = StrictMode._join_caught(ctx, rctx)
                 ctx === true && return true
+            elseif cls === :sealed
+                sealed = true
+                ctx = false
             elseif ctx === false
                 inhandler |= cls === :handler
             end
         end
-        ctx isa Type && !(BoundsError <: ctx) && !isempty(groups) &&
+        (ctx isa Type ? !(BoundsError <: ctx) : sealed) && !isempty(groups) &&
             _bounds_error_site(a, extra, inner, groups[1][2]) && return false
-        return ctx !== false || inhandler
+        return ctx !== false || inhandler || sealed
     end
 end
 
@@ -282,7 +288,8 @@ end
 
 # Each statement of `mi`'s optimized body as `:dead` (an error path under `ignore_throw()`),
 # `:caught` (in a try region whose handler can return), `:handler` (a statement of a handler, reached
-# only through a catch, that is not an error path) or `:live`, with the line of each inlining level,
+# only through a catch, that is not an error path), `:sealed` (a call in a type's caught context that
+# cannot raise one, `StrictMode._callee_context`) or `:live`, with the line of each inlining level,
 # outermost first, the specialization of each `:invoke`, and the caught context a `:caught` statement's
 # handlers give (`StrictMode._caught_contexts`). `ctx` is the caught context the body runs in.
 # `nothing` for a body that cannot be read.
@@ -296,11 +303,13 @@ function _body_classes(interp, mi::Core.MethodInstance, ctx = false)
     dead = StrictMode._deadend_mask(src.code, src, mi.specTypes, ctx)
     region = StrictMode._caught_contexts(src.code, dead, src)
     handler = isnothing(StrictMode._try_handlers(src.code)) ? falses(length(src.code)) : _catch_only_mask(src.code)
+    ctxs = isnothing(region) ? Any[false for _ in eachindex(src.code)] : region
+    sealed(i) = StrictMode._join_caught(ctx, ctxs[i]) !== false &&
+        StrictMode._callee_context(src, mi.specTypes, i, ctx, region) === false
     classes = [
-        dead[i] ? :dead : !isnothing(region) && region[i] !== false ? :caught : handler[i] ? :handler : :live
+        dead[i] ? :dead : sealed(i) ? :sealed : ctxs[i] !== false ? :caught : handler[i] ? :handler : :live
             for i in eachindex(src.code)
     ]
-    ctxs = isnothing(region) ? Any[false for _ in eachindex(src.code)] : region
     invoked = [
         Meta.isexpr(st, :invoke) ? StrictMode._invoke_mi(st.args[1]) : nothing for st in src.code
     ]
@@ -351,14 +360,14 @@ _stmt_lines(src::Core.CodeInfo, mi::Core.MethodInstance, pc::Int) =
 
 # The class of the statements an AllocCheck frame group points at: those whose inlining lines are
 # the longest prefix of the group's, outermost first. Among equally long matches `:caught` wins, then
-# `:handler`, then `:live`. A group that matches no statement is `:live`: it says nothing either way.
+# `:handler`, then `:live`, then `:sealed`. A group that matches no statement is `:live`: it says nothing either way.
 # For a group that called `callee` (the next group in), only the statements that invoke it are read
 # when one matches: lines alone cannot tell a call in a try body from one in its handler written on
 # the same line. Likewise for the group an object is allocated in (`built`, its type), only the
 # `:new` statements of that type are read when one matches, and the highest class among them is
 # taken: a throw's exception is often built on the line of the check that passes. The class comes with the caught context of the `:caught`
 # statements matched, joined.
-const _CLASS_RANK = Dict(:dead => 0, :live => 1, :handler => 2, :caught => 3)
+const _CLASS_RANK = Dict(:dead => 0, :sealed => 1, :live => 2, :handler => 3, :caught => 4)
 
 function _location_class(body, group::Vector{Base.StackTraces.StackFrame}, callee = nothing, built = nothing)
     isnothing(body) && return (:live, false)
@@ -622,7 +631,7 @@ function _walk_body_read(interp, mi::Core.MethodInstance, incaught)
         dead[i] && continue
         if Meta.isexpr(st, :invoke) || Meta.isexpr(st, :invoke_modify)
             callee = StrictMode._invoke_mi(st.args[1])
-            isnothing(callee) || push!(steps, (callee, isnothing(region) ? incaught : StrictMode._join_caught(incaught, region[i])))
+            isnothing(callee) || push!(steps, (callee, StrictMode._callee_context(src, mi.specTypes, i, incaught, region)))
         elseif Meta.isexpr(st, :call)
             ft = StrictMode._unwrap_lattice(StrictMode._stmt_arg_type(src, mi.specTypes, st.args[1]))
             ft isa Type && ft <: Union{Core.Builtin, Core.IntrinsicFunction, Core.OpaqueClosure} && continue

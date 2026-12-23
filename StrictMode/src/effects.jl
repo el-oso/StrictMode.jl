@@ -1117,10 +1117,65 @@ const _IR_FLAG_NOTHROW = Base.Compiler.IR_FLAG_NOTHROW
 _maythrow(ci, i::Int) = isnothing(ci) || iszero(ci.ssaflags[i] & _IR_FLAG_NOTHROW)
 
 # Whether statement `i` throws only exceptions known to be no `T`: each type it can throw is known
-# (`_thrown_types`) and none is a `T`. `memo` keeps the thrown types by statement.
+# (`_thrown_types`) and none is a `T`, or it is a call that cannot raise one (`_cannot_raise`). `memo`
+# keeps the thrown types by statement.
 function _rethrown(ci, @nospecialize(sig), i::Int, @nospecialize(T), memo::Dict{Int, Union{Nothing, Vector{Any}}})
     ts = get!(() -> _thrown_types(ci, sig, i), memo, i)
-    return !isnothing(ts) && all(E -> !(E <: T), ts)
+    return (!isnothing(ts) && all(E -> !(E <: T), ts)) || _cannot_raise(ci, sig, i, T)
+end
+
+# Whether statement `i` calls a Base method that has no way to a `T`, an exception type defined outside
+# Base: every argument, at the types of the call, is a value of Base's own that holds none of another
+# package's (`_only_base_data`), so the method runs Base's code alone, which cannot name a `T`. That is
+# what builds the text of an error (`string` of a `String` and an `Int`) before Base throws it.
+# `rethrow` is left out: it raises whatever is being handled.
+function _cannot_raise(ci, @nospecialize(sig), i::Int, @nospecialize(T))
+    st = ci.code[i]
+    (Meta.isexpr(st, :invoke) && _outside_base(T)) || return false
+    mi = _invoke_mi(st.args[1])
+    (mi isa Core.MethodInstance && mi.def isa Method && _sw_is_base(mi.def.module) && mi.def.name !== :rethrow) ||
+        return false
+    for k in 2:length(st.args)
+        _only_base_data(_unwrap_lattice(_stmt_arg_type(ci, sig, st.args[k]))) || return false
+    end
+    return true
+end
+
+# Whether every member of `T` is a type defined outside Base and Core.
+function _outside_base(@nospecialize(T))
+    T isa Union && return _outside_base(T.a) && _outside_base(T.b)
+    T = Base.unwrap_unionall(T)
+    return T isa DataType && !_sw_is_base(parentmodule(T))
+end
+
+# Whether a value of type `T` is Base's own through and through: its type, type parameters and fields,
+# at every depth, are concrete types defined in Base. An abstract one (`Any`, the exception a `Channel`
+# holds, the result of a `Task`) may be a value of any package. A type passed as a value is judged by
+# the types it names, since Base may call its constructor. A `Module` gives access to any code.
+function _only_base_data(@nospecialize(T), seen::Base.IdSet{Any} = Base.IdSet{Any}())
+    T isa Union && return _only_base_data(T.a, seen) && _only_base_data(T.b, seen)
+    T === Union{} && return true
+    T isa DataType || return false
+    T <: Type && return length(T.parameters) == 1 && T.parameters[1] isa Type && !_reach_carries_user(T.parameters[1])
+    (isconcretetype(T) && T !== Module && _sw_is_base(parentmodule(T))) || return false
+    T in seen && return true
+    push!(seen, T)
+    for P in T.parameters
+        P isa Type && !_only_base_data(P, seen) && return false
+    end
+    T <: Tuple && return true
+    for F in fieldtypes(T)
+        _only_base_data(F, seen) || return false
+    end
+    return true
+end
+
+# The caught context the callee of statement `i` is read in: that of the body (`caught`) joined with
+# that of the statement's handlers (`region`, `_caught_contexts`). In a type's context, a callee that
+# cannot raise one is read as if nothing caught it: its error paths end the call.
+function _callee_context(ci, @nospecialize(sig), i::Int, @nospecialize(caught), region)
+    ctx = isnothing(region) ? caught : _join_caught(caught, region[i])
+    return ctx isa Type && _cannot_raise(ci, sig, i, ctx) ? false : ctx
 end
 
 # The types the statement `i` can throw, when every one is known and concrete: `throw(x)` with `x` of a
@@ -1507,7 +1562,7 @@ function _origin_node(@nospecialize(s), mode::Symbol, caught = false)
             mi = a1 isa Core.CodeInstance ? a1.def : a1
             (mi isa Core.MethodInstance && mi.def isa Method) || continue
             _mi_is_strictmode(mi) && continue
-            push!(callees, (mi, isnothing(region) ? caught : _join_caught(caught, region[j]), j))
+            push!(callees, (mi, _callee_context(ci, _key_sig(s), j, caught, region), j))
         end
     end
     @lock _SIGNAL_MEMO_LOCK begin
@@ -2321,7 +2376,7 @@ function _scan_ci(
     dead = _skip_mask(ci.code, caught, ci, sig)
     # A callee called from a try region whose handler can return is scanned in a caught context.
     region = caught === true || !ignore_throw() ? nothing : _caught_contexts(ci.code, dead, ci)
-    callee_caught(i) = isnothing(region) ? caught : _join_caught(caught, region[i])
+    callee_caught(i) = _callee_context(ci, sig, i, caught, region)
     # Built on demand, like the escape analysis: only a non-isbits `:new` reads it.
     # Both branches are asserted, like `newsdead` above. Without it the memo's `Union{Nothing, …}`
     # is the closure's return type: the `isnothing` check narrows the FIRST load of the `Ref`, and
