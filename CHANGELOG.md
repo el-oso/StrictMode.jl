@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added: `max_bodies`, the scan's body limit, per check
+
+The allocation scan reads at most 5000 function bodies below one call and reports SM0207, "not
+established", for a larger call tree. `findings`, `audit` (and so `audit_changed`) and
+`@strict_policy` now take `max_bodies` to set another limit for that check. The default is unchanged.
+The SM0207 finding names the option.
+
 ## 0.5.28
 
 ### Fixed: a scan on a task with a small stack did not end

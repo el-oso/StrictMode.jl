@@ -585,6 +585,7 @@ end
     @strict_policy guarantees
     @strict_policy guarantees check = false
     @strict_policy guarantees only = r"^kernel_"
+    @strict_policy guarantees max_bodies = 10_000
 
 Apply `guarantees` to every definition in the enclosing module, and check the ones above this line.
 
@@ -643,6 +644,10 @@ different functions can be held to different guarantees:
 
 A later unscoped `@strict_policy` is an error, because it would replace the module's policy.
 
+`max_bodies` sets how many function bodies the allocation scan reads below one call, for the check this
+line makes (5000 by default). It is not part of the policy: a later [`audit`](@ref) of the module uses
+the default unless it is given its own `max_bodies`.
+
 `check = false` records the policy without checking, for a module that is checked elsewhere.
 Submodules inherit the policy ([`StrictMode.module_policy`](@ref)), and opting a cold helper out is
 [`@strict_exempt`](@ref).
@@ -651,7 +656,7 @@ Allocation verdicts here only warn — the same rule `@strict_function` follows,
 consumer's own precompile the proofs are not loadable and a structural guess must not break a build.
 """
 macro strict_policy(args...)
-    pos, opts = _macro_call("@strict_policy", args, (:check, :only, :exempt))
+    pos, opts = _macro_call("@strict_policy", args, (:check, :only, :exempt, :max_bodies))
     isempty(pos) && throw(ArgumentError("@strict_policy needs a guarantee or a collection of them"))
     check = get(opts, :check, true)
     spec = pos[1]
@@ -663,7 +668,7 @@ macro strict_policy(args...)
             @__MODULE__, _gs,
             $("@strict_policy at " * string(__source__.file) * ":" * string(__source__.line));
             only = $(esc(get(opts, :only, nothing))), exempt = $(esc(get(opts, :exempt, ()))),
-            require_methods = true
+            require_methods = true, max_bodies = $(esc(get(opts, :max_bodies, nothing)))
         )
         _gs
     end

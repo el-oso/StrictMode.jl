@@ -140,7 +140,7 @@ StrictMode/src/
                         a statement that makes or receives a container, never by one that reads it
                         (_reads_container: getfield, typeassert, memoryrefget, PiNode, PhiNode). `depth`
                         counts levels of BASE only — the package's own helpers are followed to the end,
-                        bounded by _SCAN_BODY_BUDGET (5000 bodies) and _SCAN_NESTING_LIMIT (1000 call
+                        bounded by _SCAN_BODY_BUDGET (5000 bodies; a caller's `max_bodies` replaces it on its task, read through _scan_budget(), which every memo of a possibly cut result keys on) and _SCAN_NESTING_LIMIT (1000 call
                         levels: the scan recurses per level) and _SCAN_STACK_MARGIN (the stack a
                         scan keeps free on its task, read by _stack_left, on Windows from
                         VirtualQuery: the runtime's low end is wrong there. Do NOT catch a stack

@@ -897,3 +897,81 @@ end
         @test !ismissing(n) && !isnothing(n) && (isempty(n.path) || first(n.path) === top)
     end
 end
+
+@testitem "max_bodies sets the scan's body limit for one check" begin
+    using StrictMode
+    module Chain
+    @noinline c4(x::Float64) = x + 1.0
+    @noinline c3(x::Float64) = c4(x) * 2.0
+    @noinline c2(x::Float64) = c3(x) - 1.0
+    @noinline c1(x::Float64) = c2(x) / 3.0
+    top(x::Float64) = c1(x)
+    @noinline deep4(x::Float64) = Float64[x]
+    @noinline deep3(x::Float64) = deep4(x)
+    deep(x::Float64) = deep3(x)
+    end
+    Chain.top(1.0)
+    code(; kw...) = (r = only(StrictMode.findings(Chain.top, (Float64,); guarantees = (:noalloc,), kw...)); StrictMode._failed(r) ? r.code : :clean)
+
+    # Each limit has its own verdict, in either order, with nothing cleared in between.
+    StrictMode.clear_cache!()
+    @test code(; max_bodies = 2) === :SM0207
+    @test code() === :clean
+    @test code(; max_bodies = 2) === :SM0207
+    @test code(; max_bodies = 5) === :clean
+    @test only(StrictMode.findings(Tuple{typeof(Chain.top), Float64}; guarantees = (:noalloc,), max_bodies = 2)).code === :SM0207
+
+    cut = only(StrictMode.findings(Chain.top, (Float64,); guarantees = (:noalloc,), max_bodies = 2))
+    @test occursin("more than 2 bodies", cut.reason)
+    @test occursin("`max_bodies`", cut.suggestion)
+    # More to read finds more: the allocation is past the small limit.
+    @test only(StrictMode.findings(Chain.deep, (Float64,); guarantees = (:noalloc,), max_bodies = 1)).code === :SM0207
+    @test only(StrictMode.findings(Chain.deep, (Float64,); guarantees = (:noalloc,))).code === :SM0002
+
+    swept(; kw...) = only(f for f in audit(Chain; sweep = true, guarantees = (:noalloc,), only = [:top], kw...) if f.guarantee === :noalloc)
+    @test swept(; max_bodies = 2).code === :SM0207
+    @test !StrictMode._failed(swept())
+
+    # The limit ends with the check, also when the check raises.
+    @test_throws ArgumentError audit(Chain; sweep = true, guarantees = (:nope,), max_bodies = 2)
+    @test StrictMode._scan_budget() == StrictMode._SCAN_BODY_BUDGET[]
+    for bad in (0, -1, 2.5, true, "10")
+        @test_throws "max_bodies must be a positive integer" StrictMode.findings(Chain.top, (Float64,); max_bodies = bad)
+    end
+    @test_throws "max_bodies must be a positive integer" audit(Chain; max_bodies = 0)
+end
+
+@testitem "@strict_policy takes max_bodies for the check it makes" begin
+    using StrictMode
+    using Base.CoreLogging: with_logger, SimpleLogger
+    load(opts) = begin
+        buf = IOBuffer()
+        with_logger(SimpleLogger(buf)) do
+            Core.eval(
+                Main, Meta.parse(
+                    """
+                    module $(replace(string(gensym(:PolicyLimit)), "#" => "_"))
+                    using StrictMode
+                    @noinline c3(x::Float64) = x * 2.0
+                    @noinline c2(x::Float64) = c3(x) - 1.0
+                    @noinline c1(x::Float64) = c2(x) / 3.0
+                    top(x::Float64) = c1(x)
+                    @strict_policy :noalloc only = [:top] $opts
+                    end
+                    """
+                )
+            )
+        end
+        String(take!(buf))
+    end
+    @test occursin("not established", load("max_bodies = 1"))
+    @test !occursin("not established", load("max_bodies = 100"))
+    @test !occursin("not established", load(""))
+    err = try
+        load("max_bodies = 0")
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("max_bodies must be a positive integer", something(err, ""))
+end

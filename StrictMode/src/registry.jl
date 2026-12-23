@@ -1132,8 +1132,9 @@ end
 # later version errors on. Callers with no policy of their own resolve it here, a world later.
 function _auto_check_module(
         mod::Module, policy = module_policy(mod), source::AbstractString = "";
-        only = nothing, exempt = (), require_methods::Bool = false
+        only = nothing, exempt = (), require_methods::Bool = false, max_bodies = nothing
     )
+    isnothing(max_bodies) || _check_max_bodies(max_bodies)
     CHECKS_ENABLED || return nothing
     # A `@strict_policy` line checks the methods defined above it. With none there, a filter has
     # nothing to match yet, so this is asked before the names are.
@@ -1151,7 +1152,12 @@ function _auto_check_module(
         unaccounted = _policy_unaccounted(mod, policy; only, exempt)
         isnothing(unaccounted) || throw(ArgumentError(_policy_checked_nothing(mod, unaccounted)))
     end
-    fs = _map_findings(_scan_findings, items)
+    outer = _budget_open(max_bodies)
+    fs = try
+        _map_findings(_scan_findings, items)
+    finally
+        _budget_close(outer)
+    end
     # The policy is the requirement here, so its line is what a reader needs; a signature with its
     # own declaration keeps that one, which `_map_findings` has already stamped.
     source == "" || (fs = [f.policy == "" ? _restamp(f, source) : f for f in fs])

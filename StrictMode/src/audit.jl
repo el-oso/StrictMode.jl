@@ -15,7 +15,7 @@ _advisory_error(@nospecialize(f), @nospecialize(types), err) = StrictFinding(
 
 """
     audit(target = :registered; guarantees = nothing, sweep = false, require = nothing,
-          only = nothing, exempt = ()) -> Vector{StrictFinding}
+          only = nothing, exempt = (), max_bodies = nothing) -> Vector{StrictFinding}
 
 Run the strict checks once and return the findings, the same `Vector{StrictFinding}`
 [`findings`](@ref) gives for a single signature. [`nfailures`](@ref) counts the failures, and
@@ -94,10 +94,20 @@ unknown guarantee, a `target` that is neither `:registered` nor a module, and an
 `exempt` entry that matches no function with a method in the module each raise an
 `ArgumentError`, since the sweep they describe would check nothing and return a clean result.
 
+`max_bodies` sets how many function bodies the allocation scan reads below one call (5000 by default),
+for every signature of this run. A signature whose call tree is larger is reported as SM0207, "not
+established". Look at why the tree is that large before raising the limit: a function compiled for
+many argument types counts once for each.
+
 This is the agent-facing path. For live feedback while you edit, use [`watch`](@ref) instead.
 """
-function audit(target = :registered; kwargs...)
-    return _audit(_scan_findings, "audit", target; kwargs...)
+function audit(target = :registered; max_bodies = nothing, kwargs...)
+    outer = _budget_open(max_bodies)
+    try
+        return _audit(_scan_findings, "audit", target; kwargs...)
+    finally
+        _budget_close(outer)
+    end
 end
 
 # The shared driver. `analyze(f, types, guarantees)` is the ONLY thing that differs between

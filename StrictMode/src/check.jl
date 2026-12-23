@@ -128,9 +128,10 @@ _mkfinding(
 _truncated_finding(md, fn, sg, g, sig; tier::Symbol = :report) = StrictFinding(
     md, fn, sg, g, :fail, sig.file, sig.line,
     "not established: the value-free scan found nothing, but did not read the whole call tree " *
-        "below this call (a body it could not read, more than $(_SCAN_BODY_BUDGET[]) bodies, calls " *
+        "below this call (a body it could not read, more than $(_scan_budget()) bodies, calls " *
         "nested more than $(_SCAN_NESTING_LIMIT) deep, or too little stack left on the task that asked)",
-    "check a smaller part of the call, or prove it with StrictModeTest (`@test_noalloc`)", tier,
+    "if the call tree is larger than the limit, raise it with `max_bodies` (`findings`, `audit`, `@strict_policy`); " *
+        "or check a smaller part of the call, or prove it with StrictModeTest (`@test_noalloc`)", tier,
     _code(:truncated, nothing)
 )
 
@@ -259,7 +260,7 @@ function _compiled_output_finding(
 end
 
 """
-    findings(f, types; guarantees = (:typestable, :noalloc)) -> Vector{StrictFinding}
+    findings(f, types; guarantees = (:typestable, :noalloc), max_bodies = nothing) -> Vector{StrictFinding}
 
 Analyze `f` for the concrete signature `types` and return one [`StrictFinding`](@ref) per
 requested guarantee. Pure analysis — `f` is never called, and this never throws on a violation: it
@@ -269,11 +270,24 @@ The engine is value-free: inferred return types plus a scan of typed IR. Its all
 are structural guesses (typed IR still carries an allocation LLVM will later elide), so **nothing
 in StrictMode gates on them**. `StrictModeTest`'s `test_signatures`/`test_compiled` re-run the same
 signatures against AllocCheck and JET, and those do gate.
+
+The allocation scan reads at most 5000 function bodies below one call, and reports SM0207, "not
+established", when it stopped there with nothing found. `max_bodies` sets another limit for this
+check. A function compiled for several signatures counts once for each.
 """
 function findings(
         @nospecialize(f), @nospecialize(types::Tuple);
-        guarantees = (:typestable, :noalloc),
+        guarantees = (:typestable, :noalloc), max_bodies = nothing,
     )
+    outer = _budget_open(max_bodies)
+    try
+        return _findings_cached(f, types, guarantees)
+    finally
+        _budget_close(outer)
+    end
+end
+
+function _findings_cached(@nospecialize(f), @nospecialize(types::Tuple), guarantees)
     # A caller that names the function hands over a constant, and the compiler propagates a constant
     # function through everything below, `@nospecialize` or not: the whole scan inferred again for
     # every such caller (99 ms per call site, against 5 ms).
@@ -312,7 +326,7 @@ function findings(
 end
 
 """
-    findings(sig::Type{<:Tuple}; guarantees = (:typestable, :noalloc)) -> Vector{StrictFinding}
+    findings(sig::Type{<:Tuple}; guarantees = (:typestable, :noalloc), max_bodies = nothing) -> Vector{StrictFinding}
 
 The same analysis for a signature type `Tuple{F, types...}`, where `F` is the type of the callable.
 This form needs no instance of `F`, so it reaches a callable object's method — `(r::Reader)(x)` — from
@@ -320,11 +334,11 @@ its type alone: `findings(Tuple{Reader, Int})` reads what `findings(Reader(1), (
 callable object is named by its type in the findings, with the type's parameters and without its
 module: `Boxed{Int64}`.
 """
-function findings(@nospecialize(sig::Type{<:Tuple}); guarantees = (:typestable, :noalloc))
+function findings(@nospecialize(sig::Type{<:Tuple}); guarantees = (:typestable, :noalloc), max_bodies = nothing)
     (sig isa DataType && !isempty(sig.parameters)) || throw(
         ArgumentError("findings: `$sig` is not a signature `Tuple{F, argtypes...}` without free type parameters")
     )
-    return findings(_callee(sig.parameters[1]), Tuple(sig.parameters[2:end]); guarantees)
+    return findings(_callee(sig.parameters[1]), Tuple(sig.parameters[2:end]); guarantees, max_bodies)
 end
 
 function _findings_uncached(@nospecialize(f), @nospecialize(types::Tuple), guarantees)

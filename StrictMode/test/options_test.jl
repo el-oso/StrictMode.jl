@@ -29,7 +29,7 @@
     @test_throws "@assert_noalias: unknown option `mutate`. Accepted options: `mutates`." @eval @assert_noalias mutate = (1,) opt_kernel!([1.0], [2.0])
     @test_throws "@strict_function: unknown option `guarantee`. Accepted options: `signatures`, `guarantees`." @eval @strict_function guarantee = (:noalloc,) opt_def(x::Int) = x
     @test_throws "@strict_exempt: unknown option `reasons`. Accepted options: `guarantees`, `reason`, `types`." @eval @strict_exempt reasons = "cold" opt_def2(x::Int) = x
-    @test_throws "@strict_policy: unknown option `checks`. Accepted options: `check`, `only`, `exempt`." @eval @strict_policy checks = false :noalloc
+    @test_throws "@strict_policy: unknown option `checks`. Accepted options: `check`, `only`, `exempt`, `max_bodies`." @eval @strict_policy checks = false :noalloc
     @test_throws "@strict_stable: unknown option `types`. It takes no options." @eval @strict_stable types = (Int,) opt_def3(x) = x
     @test_throws "@assert_reaches: unknown option `stop`. It takes no options." @eval @assert_reaches opt_kernel([1.0]) sum stop = (:x,)
     @test_throws "@assert_reaches: unknown option `stop`" @eval @assert_reaches opt_kernel([1.0]) stop = (:x,)

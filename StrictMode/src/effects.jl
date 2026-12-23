@@ -500,6 +500,23 @@ const _FAST_ALLOC_DEPTH = Ref(2)
 # computed again for every caller, so a budget that cuts often costs more than one that does not.
 const _SCAN_BODY_BUDGET = Ref(5000)
 
+# The limit in force on this task: what the caller asked for (`max_bodies`), or the default. A caller's
+# limit is opened and closed around its check, as a pair of calls and not a function taking a closure:
+# a closure over the checked function would be compiled for each one, into a consumer's image.
+_scan_budget_override() = get(task_local_storage(), :strictmode_scan_budget, nothing)::Union{Nothing, Int}
+_scan_budget() = something(_scan_budget_override(), _SCAN_BODY_BUDGET[])
+
+function _budget_open(max_bodies)
+    old = _scan_budget_override()
+    isnothing(max_bodies) || (task_local_storage()[:strictmode_scan_budget] = _check_max_bodies(max_bodies))
+    return old
+end
+_budget_close(::Nothing) = (delete!(task_local_storage(), :strictmode_scan_budget); nothing)
+_budget_close(old::Int) = (task_local_storage()[:strictmode_scan_budget] = old; nothing)
+
+_check_max_bodies(n) = (n isa Integer && !(n isa Bool) && 0 < n <= typemax(Int)) ? Int(n) :
+    throw(ArgumentError("max_bodies must be a positive integer, the most function bodies one scan reads; got $(repr(n))"))
+
 # The deepest chain of calls one scan follows; a longer one is `truncated` too. The scan recurses once
 # per call level, and this many levels fit the default task stack.
 const _SCAN_NESTING_LIMIT = 1000
@@ -621,7 +638,7 @@ const _AllocSignals = @NamedTuple{
 # uncached top body is paid per iteration of any loop containing one: measured 450 µs uncached
 # against 240 ns cached on a 256-element dot product whose bare call is 19 ns. `@assert_noalloc`
 # (heuristic mode) and `@assert_owned` ask at the same default depth, so they share one entry.
-const _TOP_SIGNAL_MEMO = IdDict{Any, Dict{Tuple{Int, UInt64, Symbol}, _AllocSignals}}()
+const _TOP_SIGNAL_MEMO = IdDict{Any, Dict{Tuple{Int, UInt64, Symbol, Int}, _AllocSignals}}()
 
 function _alloc_signals(
         @nospecialize(f), @nospecialize(types::Tuple); mode::Symbol = :full, depth::Int = _FAST_ALLOC_DEPTH[],
@@ -629,7 +646,7 @@ function _alloc_signals(
     )
     _sync_exemptions!()   # the memo key cannot see a change to `exempt_strict()`
     sig = wide ? _run_key(f, types) : _entry_key(f, types)
-    key = (depth, Base.get_world_counter(), mode)
+    key = (depth, Base.get_world_counter(), mode, _scan_budget())
     memo = @lock _SIGNAL_MEMO_LOCK begin
         bysig = get(_TOP_SIGNAL_MEMO, sig, nothing)
         isnothing(bysig) ? nothing : get(bysig, key, nothing)
@@ -639,7 +656,7 @@ function _alloc_signals(
     r = _alloc_signals_uncached(f, types, sig, depth, mode)
     _STACK_CUTS[] == cuts || return r
     @lock _SIGNAL_MEMO_LOCK get!(
-        Dict{Tuple{Int, UInt64, Symbol}, _AllocSignals}, _TOP_SIGNAL_MEMO, sig
+        Dict{Tuple{Int, UInt64, Symbol, Int}, _AllocSignals}, _TOP_SIGNAL_MEMO, sig
     )[key] = r
     return r
 end
@@ -1218,7 +1235,7 @@ end
 # kernel signatures that hashing alone cost more than the scan (profiled: ~half the runtime).
 # One body's results, by what the walk was reading it for, each with how many call levels it spans.
 const _SignalsByContext = Dict{
-    Tuple{Int, UInt64, Symbol, Any},
+    Tuple{Int, UInt64, Symbol, Any, Int},
     Tuple{Tuple{Bool, Bool, Bool, Any, Bool, Bool, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Union{Nothing, Symbol}, Bool}, Int},
 }
 const _SIGNAL_MEMO = IdDict{Any, _SignalsByContext}()
@@ -1247,7 +1264,9 @@ function _signals_by_type(@nospecialize(sig), depth::Int, seen::Base.IdSet{Any},
         return (false, false, false, nothing, false, false, nothing, nothing, nothing, false)
     end
     push!(seen, visit)
-    key = (depth, Base.get_world_counter(), mode, caught)   # any new method definition invalidates (coarse, safe)
+    # Any new method definition invalidates (coarse, safe). The body limit is part of the key because it
+    # decides whether an exempt callee's handed-in code was read in full (`_handed_code`).
+    key = (depth, Base.get_world_counter(), mode, caught, _scan_budget())
     memo = @lock _SIGNAL_MEMO_LOCK begin
         bysig = get(_SIGNAL_MEMO, sig, nothing)
         bysig === nothing ? nothing : get(bysig, key, nothing)
@@ -1492,7 +1511,7 @@ function _signal_origin(
     queue = Any[(top, _FAST_ALLOC_DEPTH[], false, mode)]
     seen = Base.IdSet{Any}()
     out = Any[]
-    while !isempty(queue) && length(seen) < _SCAN_BODY_BUDGET[]
+    while !isempty(queue) && length(seen) < _scan_budget()
         s, depth, caught, m = popfirst!(queue)
         (s, caught, m) in seen && continue
         push!(seen, (s, caught, m))
@@ -1647,7 +1666,7 @@ function _nonscheduler_origin(@nospecialize(f), @nospecialize(types::Tuple))
     while !isempty(queue)
         s, caught, sched = popfirst!(queue)
         (s, caught, sched) in seen && continue
-        length(seen) < _SCAN_BODY_BUDGET[] || return missing
+        length(seen) < _scan_budget() || return missing
         push!(seen, (s, caught, sched))
         ci = _typed_body(s)
         isnothing(ci) && return missing
@@ -2055,7 +2074,7 @@ end
 # body cannot be read, the body budget runs out, or a handed or holding value reaches a call that is
 # not resolved (a dynamic call, or a builtin that calls a function, such as `_apply_iterate`), whose
 # target cannot be read.
-const _HANDED_MEMO = IdDict{Any, Tuple{UInt, Vector{Any}, Bool}}()
+const _HANDED_MEMO = IdDict{Any, Tuple{UInt, Int, Vector{Any}, Bool}}()
 
 const _HOLDS = 0x01
 const _HANDED = 0x02
@@ -2069,7 +2088,8 @@ const _LOAD_BUILTINS = (
 function _handed_code(@nospecialize(sig))
     world = Base.get_world_counter()
     hit = @lock _SIGNAL_MEMO_LOCK get(_HANDED_MEMO, sig, nothing)
-    (!isnothing(hit) && hit[1] == world) && return hit[2], hit[3]
+    budget = _scan_budget()
+    (!isnothing(hit) && hit[1] == world && hit[2] == budget) && return hit[3], hit[4]
     found = Any[]
     complete = true
     s0 = Base.unwrap_unionall(_key_sig(sig))
@@ -2087,7 +2107,7 @@ function _handed_code(@nospecialize(sig))
         while !isempty(queue) && any(!iszero, mask)
             s, m = pop!(queue)
             (s, m) in seen && continue
-            if length(seen) >= _SCAN_BODY_BUDGET[]
+            if length(seen) >= _scan_budget()
                 complete = false
                 break
             end
@@ -2108,7 +2128,7 @@ function _handed_code(@nospecialize(sig))
             end
         end
     end
-    @lock _SIGNAL_MEMO_LOCK (_HANDED_MEMO[sig] = (world, found, complete))
+    @lock _SIGNAL_MEMO_LOCK (_HANDED_MEMO[sig] = (world, budget, found, complete))
     return found, complete
 end
 
@@ -2516,7 +2536,7 @@ function _scan_ci(
                         undecided = mode === :full ? (!alloc || !boxing || !dictlookup) :
                             mode === :alloc ? (!alloc && !boxing) : !boxing
                         if follows && undecided &&
-                                (length(seen) > _SCAN_BODY_BUDGET[] || _scan_nesting()[] >= _SCAN_NESTING_LIMIT || _stack_short())
+                                (length(seen) > _scan_budget() || _scan_nesting()[] >= _SCAN_NESTING_LIMIT || _stack_short())
                             truncated = true
                             _cut_counter()[] += 1
                         elseif follows && undecided
@@ -3345,8 +3365,8 @@ end
 # settles it: `:lookup`, `:clean`, or `:budget` when even this walk ran out of bodies. A body that
 # cannot be read is not clean, so it ends the walk as `:budget`, "not established". A registered
 # barrier is not entered; its own causes are reported where it is checked.
-const _OWNED_DEEP_BUDGET = 2000
-const _OWNED_DEEP_MEMO = Dict{Tuple{Any, UInt}, Symbol}()
+const _OWNED_DEEP_BUDGET = 2000   # `max_bodies` replaces it, as it does the scan's
+const _OWNED_DEEP_MEMO = Dict{Tuple{Any, UInt, Int}, Symbol}()
 const _OWNED_DEEP_LOCK = ReentrantLock()
 
 # One body of the walk: whether it holds a dictionary lookup of its own, and the signatures it calls
@@ -3390,7 +3410,8 @@ function _owned_node(@nospecialize(s))
 end
 
 function _owned_deep(@nospecialize(sig))
-    key = (sig, Base.get_world_counter())
+    budget = something(_scan_budget_override(), _OWNED_DEEP_BUDGET)
+    key = (sig, Base.get_world_counter(), budget)
     hit = @lock _OWNED_DEEP_LOCK get(_OWNED_DEEP_MEMO, key, nothing)
     isnothing(hit) || return hit
     seen = Base.IdSet{Any}()
@@ -3400,7 +3421,7 @@ function _owned_deep(@nospecialize(sig))
         s = popfirst!(queue)
         s in seen && continue
         push!(seen, s)
-        if length(seen) > _OWNED_DEEP_BUDGET
+        if length(seen) > budget
             v = :budget
             break
         end

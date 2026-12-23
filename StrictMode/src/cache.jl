@@ -24,7 +24,8 @@ const _CACHE_MISSES = Ref(0)
 # `_FAST_ALLOC_DEPTH[]` is part of the key: it is a user-facing knob, and a deeper walk finds
 # STRICTLY MORE than a shallower one. Omitting it hands back the shallow verdict to a caller who
 # asked to look deeper — staleness that can only ever lose findings, which is the direction that
-# goes quiet. (`_SIGNAL_MEMO` in effects.jl already keys on depth; this is the outer layer.)
+# goes quiet. (`_SIGNAL_MEMO` in effects.jl already keys on depth; this is the outer layer.) The body
+# limit (`_scan_budget`) is part of it for the same reason.
 #
 # Whether a package overrides `getproperty` on an `Untrusted` is part of it too, for `:trusted`. An
 # untyped `p.x` is a dynamic call, and the compiler records no edge for one, so defining that method
@@ -41,7 +42,7 @@ function _cache_key(@nospecialize(f), @nospecialize(types::Tuple), guarantees)
     end
     overridden = :trusted in guarantees ?
         (_untrusted_getproperty_overridden(2), _untrusted_getproperty_overridden(3)) : nothing
-    return (objectid(m), objectid(f isa _Spec ? f.mi : _ftype(f)), m.primary_world, types, Tuple(guarantees), _FAST_ALLOC_DEPTH[], overridden)
+    return (objectid(m), objectid(f isa _Spec ? f.mi : _ftype(f)), m.primary_world, types, Tuple(guarantees), _FAST_ALLOC_DEPTH[], _scan_budget(), overridden)
 end
 
 # What a cached verdict depends on, beyond its key: the compiled code the analysis read. A verdict
