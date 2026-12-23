@@ -1275,10 +1275,12 @@ JULIA_LOAD_PATH="@" julia --project=StrictMode/test/standalone StrictMode/test/s
 
 ## Key invariants
 
-- **`StrictMode` and `StrictModeTest` ship in lockstep.** StrictModeTest reaches into ~20 StrictMode
-  internals (`_alloc_signals`, `_compiled_output_finding`, `_mkfinding`, `_call_parts`, `_gate`, …),
-  so their versions move together and StrictModeTest's `[compat]` names the exact StrictMode minor
-  it was built against, not the loose `"0.4"`. A signal added to the scan must also be wired into the
+- **`StrictMode` and `StrictModeTest` have separate version numbers but are coupled.** StrictModeTest
+  reaches into ~20 StrictMode internals (`_alloc_signals`, `_compiled_output_finding`, `_mkfinding`,
+  `_call_parts`, `_gate`, …), so its `[compat]` names the exact StrictMode version it was built
+  against (`"0.5.28"`, not the loose `"0.5"`). Never derive one package's version or tag from the
+  other's, and register each from a commit of its own: TagBot skips a commit that already carries a
+  tag. A signal added to the scan must also be wired into the
   matching proof, or the reporting tier ends up STRICTER than the gating one — which is what happened
   when `unionphi` (F39) landed in `_typestable_fast` and JET could not see it.
 
