@@ -1127,6 +1127,16 @@ end
 # platform's own (`./task.jl`, `.\task.jl` on Windows).
 _file_name(@nospecialize(file)) = last(split(string(file), ('/', '\\')))
 
+# Whether an inlined frame's file is one of Base's own. An inlined frame carries no method instance, so
+# its file is all there is to go by. Base's files are recorded relative to the image (`./lock.jl`,
+# `.\lock.jl` on Windows), and a compiler may resolve them to the installed sources instead
+# (`<BINDIR>/../share/julia/base/lock.jl`), as GPUCompiler does from 2.33.
+function _is_base_file(@nospecialize(file))
+    s = string(file)
+    base = normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "")
+    return any(p -> startswith(s, p), ("./", ".\\", base))
+end
+
 # An allocation site that lies in Base's task, lock or condition code: on the way from the allocation out
 # to the nearest frame of the package's own code, the calls pass through that code. This is what a wait,
 # a yield or a lock does, and what the value-free scan reports as its own kind. A callable the
@@ -1142,11 +1152,9 @@ function _scheduler_site(@nospecialize(a))
                 !(Base.moduleroot(mi.def.module) === Base || Base.moduleroot(mi.def.module) === Core)
             break
         end
-        # An inlined frame carries no method instance, only its file. Base's own files are recorded
-        # relative to the image ("./lock.jl", or `.\lock.jl` on Windows): any other file is the package's
-        # code (the function given to `lock`, inlined into it), and the walk ends there too.
-        if fr isa Base.StackTraces.StackFrame && isnothing(mi) && fr.inlined &&
-                !(startswith(string(fr.file), "./") || startswith(string(fr.file), ".\\"))
+        # An inlined frame whose file is not Base's is the package's code (the function given to `lock`,
+        # inlined into it), and the walk ends there too.
+        if fr isa Base.StackTraces.StackFrame && isnothing(mi) && fr.inlined && !_is_base_file(fr.file)
             break
         end
         if fr isa Base.StackTraces.StackFrame && _file_name(fr.file) in StrictMode._SCHEDULER_FILES

@@ -1806,16 +1806,33 @@ end
     end
 end
 
-@testitem "an inlined Base frame is Base's whichever path separator the platform writes" begin
+@testitem "an inlined Base frame is Base's in every form its file is written in" begin
     using StrictModeTest, AllocCheck
     own_result!(t::Task, x::Int) = (t.result = x; nothing)
     site = only(check_allocs(own_result!, (Task, Int)))
     @test StrictModeTest._scheduler_site(site)
-    # Windows records Base's files as `.\task.jl`; elsewhere the backtrace is rewritten to that form.
-    win(fr) = Base.StackTraces.StackFrame(fr.func, Symbol(replace(string(fr.file), "./" => ".\\")), fr.line,
-        fr.linfo, fr.from_c, fr.inlined, fr.pointer)
-    @test any(fr -> startswith(string(fr.file), "./") || startswith(string(fr.file), ".\\"), site.backtrace)
-    @test StrictModeTest._scheduler_site((; backtrace = map(win, site.backtrace)))
+    inlined = filter(fr -> fr.inlined, site.backtrace)
+    @test any(fr -> basename(string(fr.file)) == "task.jl", inlined)
+    # The same site with the file of each inlined frame, all of them Base's, put in directory `dir`.
+    function in_dir(dir)
+        moved = map(site.backtrace) do fr
+            fr.inlined || return fr
+            Base.StackTraces.StackFrame(
+                fr.func, Symbol(dir, basename(string(fr.file))), fr.line,
+                fr.linfo, fr.from_c, fr.inlined, fr.pointer
+            )
+        end
+        return (; backtrace = moved)
+    end
+    # Relative to the image, as Linux and Windows record it, or resolved to the installed sources.
+    base = normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base")
+    for dir in ("./", ".\\", joinpath(base, ""))
+        @test StrictModeTest._scheduler_site(in_dir(dir))
+    end
+    # A package's own `task.jl` is not Base's, wherever it is installed.
+    for dir in ("/pkg/src/", "C:\\pkg\\src\\", joinpath(base * "line", ""), "")
+        @test !StrictModeTest._scheduler_site(in_dir(dir))
+    end
 end
 
 @testitem "Base code given only Base's data cannot raise another package's exception" begin

@@ -237,8 +237,10 @@ StrictMode/src/
                         _scheduler_site ends its frame walk the same way: where a non-inlined scheduler
                         frame's next frame calls one of its arguments (by method instance, or for an
                         inlined frame by matching its name against the argument type's methods), and
-                        at an inlined frame whose file is not one of Base's image-relative "./" files,
-                        which still decides a user closure inside a `lock` that itself inlined.
+                        at an inlined frame whose file is not one of Base's
+                        (_is_base_file: relative to the image, "./task.jl", or resolved to the
+                        installed share/julia/base, which GPUCompiler does from 2.33), which still
+                        decides a user closure inside a `lock` that itself inlined.
                         _in_scheduler: Base task/lock code contributes no boxing — AllocCheck reports
                         a dynamic dispatch in `trypoptask` for some callers and not others, so it is
                         not a usable signal. _ccall_ref_only judges a mutable object C code sees as

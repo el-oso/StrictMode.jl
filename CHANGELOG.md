@@ -9,6 +9,12 @@ established", for a larger call tree. `findings`, `audit` (and so `audit_changed
 `@strict_policy` now take `max_bodies` to set another limit for that check. The default is unchanged.
 The SM0207 finding names the option.
 
+### Fixed: with GPUCompiler 2.33, a box in Base's scheduler code failed `@test_noboxing`
+
+GPUCompiler 2.33 gives the files of Base as absolute paths to the installed sources. The proof tier
+recognized a call inlined from Base by a relative path only, so it counted a value boxed by an
+inlined `task.result = x` as the caller's own. It now recognizes both forms.
+
 ## 0.5.28
 
 ### Fixed: a scan on a task with a small stack did not end
