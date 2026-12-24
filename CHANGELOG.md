@@ -13,7 +13,8 @@ The SM0207 finding names the option.
 
 GPUCompiler 2.33 gives the files of Base as absolute paths to the installed sources. The proof tier
 recognized a call inlined from Base by a relative path only, so it counted a value boxed by an
-inlined `task.result = x` as the caller's own. It now recognizes both forms.
+inlined `task.result = x` as the caller's own. It now recognizes both forms. The repair is in
+StrictModeTest 0.5.25.
 
 ## 0.5.28
 
