@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.29
 
 ### Added: `max_bodies`, the scan's body limit, per check
 
