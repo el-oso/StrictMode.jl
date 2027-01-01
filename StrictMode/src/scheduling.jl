@@ -608,6 +608,12 @@ const _LOOP_RE = r"\bphi (?:double|float)\b"
 const _SCALAR_INT_RE = r"\b(?:add|sub|mul|and|or|xor|shl|lshr|ashr) i(?:8|16|32|64)\b"
 const _LOOP_INT_RE = r"\bphi i(?:8|16|32|64)\b"
 
+# A line of a loop that only counts: a label, a comment, an integer `phi`, an integer compare, a branch, or
+# an add or sub of a constant. An add of two values is not one: it is an accumulation (`s += i`, a
+# Fibonacci step) that can be all the work a loop does.
+const _COUNTING_LINE_RE = r"^\s*(?:;.*|[A-Za-z0-9._]+:.*|br .*|%\S+ = (?:phi i\d+ .*|icmp .* i\d+ .*|(?:add|sub) (?:nuw |nsw )*i\d+ %[^\s,]+, -?\d+\b.*))?$"
+_only_counts(region::AbstractString) = all(l -> occursin(_COUNTING_LINE_RE, l), eachsplit(region, '\n'))
+
 # Vector op in the text IR (any `<N x …>` value). Read per-loop to decide whether a given loop
 # vectorized — see `_loop_regions` / `scalar_fp_loops`.
 const _VEC_RE = r"<(?:vscale x )?\d+ x "
@@ -654,7 +660,8 @@ multiplies feed it.
 This is intentionally coarse — it operates on text IR, not a structured IR graph. A loop region
 is any back-edge found by `_loop_regions`; a region counts as scalar hot work if it
 contains scalar FP arithmetic (`_SCALAR_FP_RE`), or an integer loop-carried index (`phi iN`)
-combined with scalar integer arithmetic (`_SCALAR_INT_RE`). Neither branch requires a
+combined with scalar integer arithmetic (`_SCALAR_INT_RE`), unless all the region does is step and
+compare its counter. Neither branch requires a
 loop-carried FP accumulator (`phi double`/`phi float`): a region is already proven to be a loop
 by construction (it was found via a back-edge), and a plain load/compute/store loop with no
 reduction has no such accumulator — its FP values are freshly loaded each iteration.
@@ -696,7 +703,7 @@ function _scalar_fp_loops(s::AbstractString)
     for r in regions
         _loop_vectorized(r) && continue   # this loop vectorized → fine
         is_scalar_hot = occursin(_SCALAR_FP_RE, r) ||
-            (occursin(_LOOP_INT_RE, r) && occursin(_SCALAR_INT_RE, r))
+            (occursin(_LOOP_INT_RE, r) && occursin(_SCALAR_INT_RE, r) && !_only_counts(r))
         is_scalar_hot || continue
         # An in-order reduction sits in the vectorizer's MAIN loop (`vector.body`), which runs the
         # whole trip count, so the bounded-remainder exclusion does not apply to it.

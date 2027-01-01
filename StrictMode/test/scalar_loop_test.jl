@@ -134,3 +134,35 @@ end
     @test StrictMode._scalar_fp_loops(first_)
     @test StrictMode._scalar_fp_loops(last_)
 end
+
+@testitem "a loop that only counts is not a scalar hot loop" begin
+    using StrictMode
+    fn(body) = """
+    define i64 @julia_f_1(i64 signext %value_phi69) {
+    L57.preheader:
+      br label %L178.us
+
+    L178.us:                                          ; preds = %L178.us, %L57.preheader
+      %value_phi4.us = phi i64 [ %11, %L178.us ], [ 0, %L57.preheader ]
+    $(body)  %.not50.us = icmp eq i64 %value_phi4.us, %value_phi69
+      br i1 %.not50.us, label %L189, label %L178.us
+
+    L189:                                             ; preds = %L178.us
+      ret i64 0
+    }
+    """
+    step = "  %11 = add i64 %value_phi4.us, 6\n"
+    @test length(StrictMode._loop_regions(fn(step))) == 1
+    @test !StrictMode._scalar_fp_loops(fn(step))
+    @test !StrictMode._scalar_fp_loops(fn("  %11 = add nuw nsw i64 %value_phi4.us, 6\n"))
+    # Any work makes it a scalar loop: a loaded value added up, or an add of two loop values.
+    sum_ = "  %s = phi i64 [ %s2, %L178.us ], [ 0, %L57.preheader ]\n"
+    @test StrictMode._scalar_fp_loops(fn(sum_ * step * "  %v = load i64, ptr %p, align 8\n  %s2 = add i64 %s, %v\n"))
+    @test StrictMode._scalar_fp_loops(fn(sum_ * step * "  %s2 = add i64 %s, %value_phi4.us\n"))
+    for work in (
+            "  %x = mul i64 %value_phi4.us, 3\n", "  store i64 %value_phi4.us, ptr %p, align 8\n",
+            "  call void @g(i64 %value_phi4.us)\n", "  %q = getelementptr i8, ptr %p, i64 %value_phi4.us\n",
+        )
+        @test StrictMode._scalar_fp_loops(fn(step * work))
+    end
+end

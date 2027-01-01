@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed: an empty counting loop was reported as a scalar hot loop
+
+`scalar_fp_loops` and the `:no_scalar_loops` guarantee counted a loop that only steps and compares its
+counter. Such a loop does no work and is not counted. A loop with any other instruction, or one that adds
+two values, still is.
+
 ### Fixed: a caught throw in code without a line number passed the allocation proof
 
 An allocation on the way to a throw that a `catch` handles is on a path that returns, so the proofs
