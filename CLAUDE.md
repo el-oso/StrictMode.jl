@@ -1109,14 +1109,18 @@ StrictModeTest/       — the PROOF tier, a SEPARATE package, sibling subfolder,
                         specialization the statement names AND the one AllocCheck compiles for it
                         (_compiled_callee): DomainError(::Any) in the IR is DomainError(::Int64) in a frame.
                         A backtrace that ends at "multiple call sites" names no caller, so such a site is
-                        judged once per caught context the call reaches its outermost body in
+                        judged once per context the call reaches its outermost body in
                         (_call_contexts, over _walk_body's steps along the compiled specializations, run only
-                        when such a site exists) and kept when one keeps it. A body with no context is
+                        when such a site exists) and kept when one keeps it. A context is the caught context plus
+                        `counts`: reached from a handler statement, or by a call that cannot raise what the
+                        handler returns for (:sealed), which _walk_body reads per call and every callee
+                        inherits. AllocCheck never enters a body called only from handlers, so without
+                        `counts` what it allocates on RETURNING is lost. A body with no context is
                         reached only on error paths and its site is dropped, PROVIDED the walk was complete
                         and _invoke_reach names the body; otherwise the site is KEPT, marked with
                         _UNREAD_FRAME and named in the reason. A
-                        site kept this way ends with _CAUGHT_FRAME, which tells _checked_allocs and
-                        _exempt_split to place it by its CAUGHT calls (_caught_elsewhere: the same contexts,
+                        site kept this way ends with _COUNTED_FRAME, which tells _checked_allocs and
+                        _exempt_split to place it by the calls that make it count (_caught_elsewhere: the same contexts,
                         leaving out what runs below an excused callee, its handed-in code aside): the plain
                         graph also holds calls on error paths, and through those a throw caught only inside
                         an exempt function read as the caller's. The second

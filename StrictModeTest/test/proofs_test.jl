@@ -2264,3 +2264,94 @@ end
         end
     end
 end
+
+@testitem "a helper a handler calls twice keeps what it allocates on returning" begin
+    using StrictMode, StrictModeTest, Test
+
+    # Each helper is compiled once, so AllocCheck ends the backtrace of its sites at "multiple call sites".
+    module Handled
+    using StrictMode
+    mutable struct Obj
+        x::Int
+    end
+    struct Stop <: Exception end
+    @noinline use(r) = r.x
+    @noinline make(n) = Obj(n)
+    @noinline via(n) = use(make(n)) + 1
+    @noinline fails(n) = n > 100 ? throw(DomainError(Obj(n))) : n
+    @noinline len(s) = ncodeunits(s)
+    once(n::Int) = try
+        10 ÷ n
+    catch
+        use(make(n))
+    end
+    twice(n::Int) = try
+        10 ÷ n
+    catch
+        a = use(make(n))
+        b = use(make(n + 1))
+        a + b
+    end
+    # One of the calls is in another function the handler calls.
+    below(n::Int) = try
+        10 ÷ n
+    catch
+        a = via(n)
+        b = use(make(n + 1))
+        a + b
+    end
+    # `string` cannot raise the `Stop` the handler returns for, and returns on the way to one.
+    stops(n::Int) = try
+        len(string(n))
+        len(string(n + 1))
+        throw(Stop())
+    catch err
+        err isa Stop || rethrow()
+        0
+    end
+    # Passing controls: a helper that allocates only on the way to a throw nothing catches, and a
+    # handler that does not return.
+    uncaught(n::Int) = try
+        10 ÷ n
+    catch
+        a = fails(n)
+        b = fails(n + 1)
+        a + b
+    end
+    rethrows(n::Int) = try
+        10 ÷ n
+    catch
+        a = use(make(n))
+        b = use(make(n + 1))
+        a + b > 5 ? throw(DomainError(a)) : rethrow()
+    end
+    # The handler is the exempt function's, or the caller's own beside it.
+    @noinline exempted(n::Int) = twice(n)
+    @strict_exempt :noalloc reason = "test" exempted
+    by_exempt(n::Int) = exempted(n)
+    beside_exempt(n::Int) = exempted(n) + twice(n + 1)
+    end
+    M = Handled
+    T = (Int,)
+    S = StrictModeTest
+    merged(a) = any(fr -> fr.func === Symbol("multiple call sites"), a.backtrace)
+    every(f) = S.AllocCheck.check_allocs(f, T; ignore_throw = false)
+    proof(f) = only(proof_findings(f, T; guarantees = (:noalloc,)))
+    objects(sites) = count(a -> a isa S.AllocCheck.AllocationSite && a.type === M.Obj, sites)
+    @test objects(first(S._checked_allocs(M.once, T))) == 1
+    for f in (M.twice, M.below)
+        @test any(merged, every(f))
+        @test objects(first(S._checked_allocs(f, T))) == 1
+        @test StrictMode._failed(proof(f))
+    end
+    @test any(merged, every(M.stops))
+    @test any(a -> a isa S.AllocCheck.AllocationSite && a.type <: Memory, first(S._checked_allocs(M.stops, T)))
+    @test !any(a -> a isa S.AllocCheck.AllocationSite && a.type === DomainError, first(S._checked_allocs(M.stops, T)))
+    for f in (M.uncaught, M.rethrows)
+        @test objects(filter(merged, every(f))) == 1
+        @test isempty(first(S._checked_allocs(f, T)))
+        @test !StrictMode._failed(proof(f))
+    end
+    @test proof(M.by_exempt).code === :SM0018
+    @test StrictMode._failed(proof(M.beside_exempt)) && proof(M.beside_exempt).code === :SM0002
+end

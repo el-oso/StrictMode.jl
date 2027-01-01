@@ -27,6 +27,15 @@ function the handler calls, that call and the box of the reference it is passed 
 box failed `:noboxing`, although nothing catches the throw. They count now only where a `catch` returns for a
 `BoundsError`.
 
+### Fixed: a helper a handler calls twice passed the allocation proof
+
+AllocCheck skips what only a `catch` block runs, and for a function called from several places it does not
+name the callers. StrictModeTest then dropped what such a function allocates on its way to returning when a
+handler calls it two times, as in `catch; a = use(make(n)); b = use(make(n + 1)); a + b; end`; with one call the
+site was kept. The same happened to a Base function called two times in a `try` whose handler returns only
+for an exception type Base cannot throw. Such a site now counts when a call of the function is on a path that
+returns. A function that allocates only on the way to a throw nothing catches still has no site.
+
 ## 0.5.30
 
 ### Fixed: an empty counting loop was reported as a scalar hot loop

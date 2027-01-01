@@ -219,7 +219,8 @@ handler can return is read with none of its statements skipped as error paths, a
 calls, since any throw below it ends in that handler. Both tiers count what the callee allocates there:
 the scan keeps a separate verdict for each body read in that context, and the proof keeps a site whose
 frames outside the caught call lie on no error path. A callee called from several places counts there when
-one of its calls is caught; an error helper whose every call is uncaught does not. AllocCheck does not
+one of its calls is caught; an error helper whose every call is uncaught does not. What a callee allocates
+on its way to returning counts when a handler that returns calls it, from one place or from several. AllocCheck does not
 name the callers of such a site, so the proof reads them from the call graph, and when it cannot read
 every call it keeps the site and the failure's reason says so.
 
