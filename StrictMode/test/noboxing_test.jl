@@ -310,6 +310,52 @@ end
     @test @allocated(literal!(r)) == 0
 end
 
+@testitem "a value boxed to be passed fails :noboxing where the callee stores it, in both tiers" begin
+    using StrictMode, StrictModeTest
+    struct Holds
+        x::Any
+    end
+    struct Pair2
+        a::Float64
+        b::Float64
+    end
+    # None of these specializes on `x`, so Julia compiles each once, for `Any`.
+    @noinline store(@nospecialize(x)) = Holds(x)
+    @noinline relay(@nospecialize(x)) = store(x)
+    @noinline read(@nospecialize(x)) = x isa Int ? x + 1 : 0
+    @noinline domain(n) = n > 3 ? throw(DomainError(n)) : n
+    store_int(n::Int) = store(n)
+    store_struct(a::Float64, b::Float64) = store(Pair2(a, b))
+    relay_int(n::Int) = relay(n)
+    caught(n::Int) = try
+        domain(n)
+    catch
+        -1
+    end
+    # No box: the reference exists before the call, or the callee keeps none.
+    store_string(s::String) = store(s)
+    store_literal() = store(1.5)
+    store_bool(b::Bool) = store(b)
+    on_throw_path(n::Int) = n < 0 ? (store(n); error("negative")) : n
+    # Julia boxes `n` at this call too. AllocCheck compiles `read` for `Int` and lists no site, and the
+    # scan is not stricter than the proof.
+    read_int(n::Int) = read(n)
+    for (f, T, boxes) in (
+            (store_int, (Int,), true), (store_struct, (Float64, Float64), true), (relay_int, (Int,), true),
+            (caught, (Int,), true),
+            (store_string, (String,), false), (store_literal, (), false), (store_bool, (Bool,), false),
+            (on_throw_path, (Int,), false), (read_int, (Int,), false),
+        )
+        for g in (:noboxing, :noalloc)
+            scan = only(findings(f, T; guarantees = (g,)))
+            @test StrictMode._failed(scan) == boxes
+            @test StrictMode._failed(only(proof_findings(f, T; guarantees = (g,)))) == boxes
+        end
+    end
+    # The warning names the callee that stores the value.
+    @test occursin("store", StrictMode._origin_note(store_int, (Int,); mode = :boxing))
+end
+
 @testitem ":noboxing passes a walk that reads Any elements and narrows each with isa" begin
     using StrictMode, StrictModeTest
     # Loading an element of a `Vector{Any}`, or of the `Memory{Any}` behind a `Dict{String, Any}`,

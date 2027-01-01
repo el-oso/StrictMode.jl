@@ -1581,7 +1581,10 @@ function _origin_node(@nospecialize(s), mode::Symbol, caught = false)
             mi = a1 isa Core.CodeInstance ? a1.def : a1
             (mi isa Core.MethodInstance && mi.def isa Method) || continue
             _mi_is_strictmode(mi) && continue
-            push!(callees, (mi, _callee_context(ci, _key_sig(s), j, caught, region), j))
+            c = _callee_context(ci, _key_sig(s), j, caught, region)
+            push!(callees, (mi, c, j))
+            x = _unwidened_callee(ci, _key_sig(s), st, mi)
+            isnothing(x) || push!(callees, (x, c, j))
         end
     end
     @lock _SIGNAL_MEMO_LOCK begin
@@ -1940,6 +1943,42 @@ function _boxing_store(ci, @nospecialize(sig), st::Expr, @nospecialize(callee) =
     end
     return false
 end
+
+# The specialization of the callee of the `:invoke` statement `st` for the argument types inferred there,
+# when Julia runs a wider one (`mi`) that holds an argument as a reference and the value passed for it
+# is boxed to be passed (`_boxed_on_store`); `nothing` otherwise. Julia boxes that value at the call
+# whatever the callee does with it. AllocCheck compiles the specialization named here instead, so the
+# box is one of its sites only where that body needs it: it stores the argument in a field of type `Any`.
+# The wider body shows neither, because there the argument is already a reference.
+#
+# Arguments whose type nests deeper than 8 levels are not read: a recursive method that wraps its
+# argument (`f(@nospecialize(x)) = f((x,))`) would name a new specialization at every level.
+function _unwidened_callee(ci, @nospecialize(sig), st::Expr, mi::Core.MethodInstance)
+    m = mi.def
+    (m isa Method && !Base.isdispatchtuple(mi.specTypes)) || return nothing
+    ps = Base.unwrap_unionall(mi.specTypes).parameters
+    ats = Any[]
+    boxed = false
+    for k in 2:length(st.args)
+        a = st.args[k]
+        a isa Expr && return nothing   # a static parameter: its type is not read here
+        T = _unwrap_lattice(_stmt_arg_type(ci, sig, a))
+        (T isa Type && !_nests_deeper(T, 8)) || return nothing
+        push!(ats, T)
+        P = ps[min(k - 1, length(ps))]
+        Base.isvarargtype(P) && (P = isdefined(P, :T) ? P.T : Any)
+        boxed = boxed || (_reference_slot(P) && _boxed_on_store(ci, sig, a))
+    end
+    boxed || return nothing
+    tt = Core.apply_type(Tuple, ats...)
+    (tt <: mi.specTypes && tt != mi.specTypes) || return nothing
+    env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, m.sig)::Core.SimpleVector
+    env[1] === Union{} && return nothing
+    spec = Base.specialize_method(m, env[1], env[2]::Core.SimpleVector)
+    return spec isa Core.MethodInstance && spec !== mi ? spec : nothing
+end
+
+_nests_deeper(@nospecialize(T), n::Int) = T isa DataType && (iszero(n) || any(p -> _nests_deeper(p, n - 1), T.parameters))
 
 # Is statement `pc` of the body of `sig` the scheduler's: inlined from Base's task, lock or condition
 # code (or in such a body, `frame`), with neither the package's code nor a callable the scheduler was
@@ -2562,6 +2601,12 @@ function _scan_ci(
                                 a2 = b2 = false
                             else
                                 a2, b2, d2, _, br2, up2, ex2, bd2, bb2, tr2 = _signals_by_type(_callee_key(mi), sub, seen, mode, cc)
+                                x = b2 ? nothing : _unwidened_callee(ci, sig, st, mi)
+                                if !isnothing(x)
+                                    xa, b2, _, _, _, _, _, _, _, xtr = _signals_by_type(_callee_key(x), sub, seen, mode, cc)
+                                    a2 |= xa
+                                    tr2 |= xtr
+                                end
                             end
                             tr2 && (truncated = true)
                             isnothing(barrier_dict) && (barrier_dict = bd2)
