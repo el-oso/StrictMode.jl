@@ -1087,11 +1087,13 @@ StrictModeTest/       — the PROOF tier, a SEPARATE package, sibling subfolder,
                         calls is outside the try, so its own throw is an error path). A try-region
                         group whose handlers return only for a type (_handler_filter) does not end
                         the walk: the groups inside it are classified in that caught context
-                        (_body_classes(interp, mi, ctx)), and a dead one drops the site. In a type's
-                        context a jl_bounds_error* call, and the MemoryRef box reported at the same
+                        (_body_classes(interp, mi, ctx)), and a dead one drops the site. A
+                        jl_bounds_error* call, and the MemoryRef box reported at the same
                         frames where the statements there are a memoryrefnew of that type plus
                         allocation-free ones (_bounds_error_site/_quiet_stmt), is a BoundsError
-                        throw and is dropped when the type does not cover it — on 1.12 under
+                        throw and is dropped wherever no enclosing handler returns for it
+                        (StrictMode._returns_for: a handler statement outside any try, or a try whose
+                        handler returns only for another type) — on 1.12 under
                         --check-bounds=yes codegen checks memoryrefnew even where the IR marks it
                         unchecked. Groups are
                         matched to statements by their inlining lines (_stmt_lines, which follows

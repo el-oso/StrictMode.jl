@@ -19,6 +19,14 @@ a handler, failed `:noalloc` and `:noboxing` on the box of the value passed to t
 names `DomainError(::Any)` at that call and AllocCheck names `DomainError(::Int64)`. The call is now
 matched under either name, so the site is read as the error path it is on.
 
+### Fixed: an uncaught bounds check in a handler failed the allocation proof
+
+On Julia 1.12, codegen checks the index of a `Memory`, and under `--check-bounds=yes` that of a `Vector`,
+with a runtime call that throws the `BoundsError`. In a handler, as in `try; work(n); catch; v[i]; end`, or in a
+function the handler calls, that call and the box of the reference it is passed failed `:noalloc`, and the
+box failed `:noboxing`, although nothing catches the throw. They count now only where a `catch` returns for a
+`BoundsError`.
+
 ## 0.5.30
 
 ### Fixed: an empty counting loop was reported as a scalar hot loop

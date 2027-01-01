@@ -2206,3 +2206,61 @@ end
         StrictMode.clear_cache!()
     end
 end
+
+@testitem "a bounds check a handler makes uncaught passes the proof" begin
+    using StrictMode, StrictModeTest, Test
+
+    # Where codegen checks a `memoryrefnew` itself, the throw is a `jl_bounds_error*` call and the box of
+    # the reference it is passed: on Julia 1.12 for a `Memory`, and for a `Vector` under
+    # `--check-bounds=yes`.
+    module Bounds
+    @noinline pick(v, i) = v[i]
+    helper(v, i::Int) = try
+        10 ÷ i
+    catch
+        pick(v, i)
+    end
+    direct(v, i::Int) = try
+        10 ÷ i
+    catch
+        v[i]
+    end
+    twice(v, i::Int) = try
+        10 ÷ i
+    catch
+        a = pick(v, i)
+        b = pick(v, i + 1)
+        a + b
+    end
+    caught(v, i::Int) = try
+        pick(v, i)
+    catch
+        -1
+    end
+    # The handler's own error is caught.
+    nested(v, i::Int) = try
+        10 ÷ i
+    catch
+        try
+            pick(v, i)
+        catch
+            -1
+        end
+    end
+    end
+    M = Bounds
+    for V in (Vector{Int}, Memory{Int})
+        T = (V, Int)
+        for f in (M.helper, M.direct, M.twice), g in (:noalloc, :noboxing)
+            @test isempty(first(StrictModeTest._checked_allocs(f, T)))
+            @test !StrictMode._failed(only(proof_findings(f, T; guarantees = (g,))))
+        end
+        for f in (M.caught, M.nested)
+            every = StrictModeTest.AllocCheck.check_allocs(f, T; ignore_throw = false)
+            @test !isempty(every)
+            @test length(first(StrictModeTest._checked_allocs(f, T))) ==
+                count(!StrictModeTest._nonallocating_runtime_call, every)
+            @test StrictMode._failed(only(proof_findings(f, T; guarantees = (:noalloc,))))
+        end
+    end
+end

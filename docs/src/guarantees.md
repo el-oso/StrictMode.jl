@@ -240,7 +240,8 @@ the IR marks unchecked. Both tiers name that throw as a `BoundsError`. The scan 
 proof treats a `jl_bounds_error*` runtime call as that throw, together with the box of the memory reference
 it is passed when the box has the same frames and the IR statements there are a `memoryrefnew` of a
 reference of the box's type plus others that allocate nothing. Under `err isa ArgumentError || rethrow()`
-neither counts the `BoundsError`; under a handler that returns for it, both do.
+neither counts the `BoundsError`; under a handler that returns for it, both do. An index out of bounds
+in a handler that nothing else encloses is uncaught, and neither counts it.
 
 **A branch that cannot run.** A value compared with itself is always `===` to itself, so the scan never
 follows the false side of a `goto` on `x === x`. Inlining leaves that guard whenever a callee receives the

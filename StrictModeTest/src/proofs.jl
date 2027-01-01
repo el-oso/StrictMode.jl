@@ -296,7 +296,7 @@ function _caught_verdict(classes, @nospecialize(a), extra, groups, @nospecialize
             inhandler |= cls === :handler
         end
     end
-    (ctx isa Type ? !(BoundsError <: ctx) : sealed) && !isempty(groups) &&
+    !isempty(groups) && !StrictMode._returns_for(ctx, BoundsError) &&
         _bounds_error_site(a, extra, inner, groups[1][2]) && return false
     return ctx !== false || inhandler || sealed
 end
