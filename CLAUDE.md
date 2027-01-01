@@ -1051,7 +1051,8 @@ StrictModeTest/       — the PROOF tier, a SEPARATE package, sibling subfolder,
                         _checked_allocs and _exempt_split each return those sites third. A
                         site is taken from the call only when the graph names its specialization
                         inside the excused callee; a graph that cannot
-                        be read in full keeps the site. The filter runs on every site, from
+                        be read in full keeps the site, and when it was cut at _BARRIER_WALK_MAX the
+                        reason says so (_cut_note). The filter runs on every site, from
                         either AllocCheck run, whenever the call reaches a barrier; only when it
                         leaves NO site and the scan finds alloc/boxing/abscontainer is the
                         unfiltered list returned (never more permissive than the scan). _is_boxing drops a DynamicDispatch that is a C
@@ -1093,10 +1094,16 @@ StrictModeTest/       — the PROOF tier, a SEPARATE package, sibling subfolder,
                         throw and is dropped when the type does not cover it — on 1.12 under
                         --check-bounds=yes codegen checks memoryrefnew even where the IR marks it
                         unchecked. Groups are
-                        matched to statements by the inlining lines of Base.IRShow.buildLineInfoNode
-                        (a raw getdebugidx line can index a further line table) and, for a group
+                        matched to statements by their inlining lines (_stmt_lines, which follows
+                        nested line tables as codegen does and gives -1 for a level with no line, as
+                        the frame has it; Base.IRShow.buildLineInfoNode gives NO lines for such a
+                        statement, so do not use it) and, for a group
                         that called a callee, by the :invoke of that callee: a try-body call and a
-                        handler call on one line have the same lines. The second
+                        handler call on one line have the same lines. A callee's :invokes are all read
+                        when no line matches (LLVM gives a merged call line 0). A group that matches
+                        no statement of a body that catches is :unplaced: the site is KEPT, marked with
+                        _UNMATCHED_FRAME and named in the reason (_unmatched_note). Failing to match
+                        must never read as an error path. The second
                         run is the cost: ~20 s on a @strict-guarded signature, measured.
                         _kept/_Stamp keep two reads for the session: the sites of a signature
                         (_SITES_MEMO) and what the walk

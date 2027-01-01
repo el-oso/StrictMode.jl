@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: a caught throw in code without a line number passed the allocation proof
+
+An allocation on the way to a throw that a `catch` handles is on a path that returns, so the proofs
+count it. StrictModeTest finds the `try` such a site is in by its line numbers. The expression a
+`@generated` function returns without a `LineNumberNode` has none, and a call in it, inlined into a
+`try`, was matched to other statements on the same line and its site was dropped. Such a statement is
+now matched, and a call that no line matches is placed by the function it calls. A site that still
+matches no statement counts as the call's own, and the failure's reason says so and gives its location.
+
+### Fixed: the allocation proof did not say that it stopped reading a large call graph
+
+StrictModeTest reads at most 4096 function bodies to find the sites reached only through an allocation
+barrier or an exempt function. In a larger call graph those sites count as the call's own. The reason
+of a `:noalloc` or `:noboxing` failure now says that the limit was reached. The limit is unchanged.
+
 ## 0.5.29
 
 ### Added: `max_bodies`, the scan's body limit, per check

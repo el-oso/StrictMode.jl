@@ -138,7 +138,8 @@ is compiled once, and AllocCheck ends its backtrace at a frame named "multiple c
 backtrace cannot name the barrier. The call graph is read as AllocCheck compiles it: a call leads
 to the specialization for the argument types inferred there. If the call also reaches that
 helper outside the barrier, its sites are kept, as they are whenever the call graph outside the
-barriers cannot be read in full. A site whose specialization the call graph does not name at all
+barriers cannot be read in full. At most 4096 function bodies are read, and a failure in a larger call
+graph says that the limit was reached. A site whose specialization the call graph does not name at all
 is kept too, and the failure's reason says that it could not be matched to the call graph and names
 the specialization: the graph is StrictModeTest's reading of what AllocCheck compiled, so that is a
 defect to report, not a property of your code. `divergence_report` / `StrictDivergence` run both engines on one

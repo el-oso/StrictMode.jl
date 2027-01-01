@@ -215,6 +215,8 @@ const _THROW_ONLY_RUNTIME = (
 # the call, and what they do on the way to returning still counts.
 # A site on the way to a bounds check's `BoundsError` (`_bounds_error_site`) that no enclosing handler
 # returns for is on an error path.
+# A site with a group no statement of its body matches (`:unplaced`) is kept, unless a group further out
+# lies on an error path, and its backtrace then ends with `_UNMATCHED_FRAME`, which the failure names.
 function _caught_sites(extra)
     interp = Base.Compiler.NativeInterpreter(Base.get_world_counter())
     bodies = Dict{Tuple{Core.MethodInstance, Any}, Any}()
@@ -242,7 +244,10 @@ function _caught_sites(extra)
             inner = get!(() -> _body_classes(interp, mi, ctx), bodies, (mi, ctx))
             cls, rctx = _location_class(inner, g, c, k == 1 ? built : nothing)
             cls === :dead && return false
-            if cls === :caught
+            if cls === :unplaced
+                push!(a.backtrace, _UNMATCHED_FRAME)
+                return true
+            elseif cls === :caught
                 ctx = StrictMode._join_caught(ctx, rctx)
                 ctx === true && return true
             elseif cls === :sealed
@@ -256,6 +261,20 @@ function _caught_sites(extra)
             _bounds_error_site(a, extra, inner, groups[1][2]) && return false
         return ctx !== false || inhandler || sealed
     end
+end
+
+# The last frame of a site `_caught_sites` kept because its lines match no statement.
+const _UNMATCHED_FRAME = Base.StackTraces.StackFrame("no matching statement", "unknown", 0)
+_is_unmatched(@nospecialize(a)) = hasproperty(a, :backtrace) && !isempty(a.backtrace) && last(a.backtrace) == _UNMATCHED_FRAME
+
+# What a failure says of those sites.
+function _unmatched_note(sites)
+    unmatched = filter(_is_unmatched, sites)
+    isempty(unmatched) && return ""
+    at = unique!(String["$(basename(string(a.backtrace[1].file))):$(a.backtrace[1].line)" for a in unmatched])
+    return " " * string(length(unmatched)) * " site(s) on the way to a throw could not be matched to a statement, " *
+        "so whether a `catch` handles the throw is unknown and they are counted as the call's own: " *
+        join(at, ", ") * "."
 end
 
 # Whether site `a` is a bounds check's throw of a `BoundsError`: a call to a `jl_bounds_error*` runtime
@@ -315,7 +334,7 @@ function _body_classes(interp, mi::Core.MethodInstance, ctx = false)
     ]
     refs = Any[_quiet_stmt(src, mi.specTypes, st) for st in src.code]
     news = Any[_built_type(src, i) for i in eachindex(src.code)]
-    return (classes, [_stmt_lines(src, mi, i) for i in eachindex(src.code)], invoked, ctxs, refs, news)
+    return (classes, [_stmt_lines(src, i) for i in eachindex(src.code)], invoked, ctxs, refs, news)
 end
 
 # The type statement `i` builds: a `:new`, or a call of the type's own constructor (AllocCheck reports
@@ -354,23 +373,46 @@ function _caught_mask(code::Vector{Any}, dead::BitVector)
 end
 
 # The line of statement `pc` at each inlining level, outermost first, read as codegen reads it for
-# the debug locations AllocCheck's frames come from (a line can index a further line table).
-_stmt_lines(src::Core.CodeInfo, mi::Core.MethodInstance, pc::Int) =
-    Int[Int(l.line) for l in Base.IRShow.buildLineInfoNode(src.debuginfo, mi, pc)]
+# the debug locations AllocCheck's frames come from (a line can index a further line table). A level with
+# no line of its own, as in the expression a generator returns without a `LineNumberNode`, is -1, as in
+# the frame; `Base.IRShow.buildLineInfoNode` gives no lines at all for such a statement. Empty for a
+# statement codegen sets no location for.
+function _stmt_lines(src::Core.CodeInfo, pc::Int)
+    lines = Int[]
+    return _append_lines!(lines, src.debuginfo, pc) ? lines : empty!(lines)
+end
+
+function _append_lines!(lines::Vector{Int}, di::Core.DebugInfo, pc::Int)
+    while true
+        line, edge, at = Int.(Base.Compiler.getdebugidx(di, pc))
+        line == 0 && edge == 0 && return false
+        if isnothing(di.linetable) || pc <= 0 || line < 0
+            push!(lines, line)
+        else
+            _append_lines!(lines, di.linetable, line) || return false
+        end
+        edge == 0 && return true
+        di, pc = di.edges[edge], at
+    end
+    return
+end
 
 # The class of the statements an AllocCheck frame group points at: those whose inlining lines are
 # the longest prefix of the group's, outermost first. Among equally long matches `:caught` wins, then
-# `:handler`, then `:live`, then `:sealed`. A group that matches no statement is `:live`: it says nothing either way.
+# `:handler`, then `:live`, then `:sealed`. A group that matches no statement is `:unplaced` in a body that
+# catches anything or that could not be read, and `:live` in any other, which no `catch` of its own can
+# make a returning path.
 # For a group that called `callee` (the next group in), only the statements that invoke it are read
-# when one matches: lines alone cannot tell a call in a try body from one in its handler written on
-# the same line. Likewise for the group an object is allocated in (`built`, its type), only the
-# `:new` statements of that type are read when one matches, and the highest class among them is
-# taken: a throw's exception is often built on the line of the check that passes. The class comes with the caught context of the `:caught`
-# statements matched, joined.
+# when there are any, by their lines when one matches and otherwise all of them, since LLVM gives merged
+# calls line 0: lines alone cannot tell a call in a try body from one in its handler written on the same
+# line. Likewise for the group an object is allocated in (`built`, its type), only the `:new` statements of
+# that type are read when one matches, and the highest class among them is taken: a throw's exception is
+# often built on the line of the check that passes. The class comes with the caught context of the
+# `:caught` statements matched, joined.
 const _CLASS_RANK = Dict(:dead => 0, :sealed => 1, :live => 2, :handler => 3, :caught => 4)
 
 function _location_class(body, group::Vector{Base.StackTraces.StackFrame}, callee = nothing, built = nothing)
-    isnothing(body) && return (:live, false)
+    isnothing(body) && return (:unplaced, false)
     classes, stacks, invoked, ctxs, _, news = body
     if !isnothing(built)
         # A constructor inlined into the body puts its `:new` one level deeper than the frames
@@ -393,8 +435,14 @@ function _location_class(body, group::Vector{Base.StackTraces.StackFrame}, calle
     if !isnothing(callee)
         best, cls, ctx = _location_class(classes, stacks, ctxs, group, i -> invoked[i] === callee)
         best > 0 && return (cls, ctx)
+        calls = findall(c -> c === callee, invoked)
+        if !isempty(calls)
+            cls = argmax(c -> _CLASS_RANK[c], classes[calls])
+            return (cls, foldl(StrictMode._join_caught, (ctxs[i] for i in calls if classes[i] === :caught); init = false))
+        end
     end
-    _, cls, ctx = _location_class(classes, stacks, ctxs, group, Returns(true))
+    best, cls, ctx = _location_class(classes, stacks, ctxs, group, Returns(true))
+    best == 0 && any(in((:caught, :handler, :sealed)), classes) && return (:unplaced, false)
     return (cls, ctx)
 end
 
@@ -770,24 +818,28 @@ end
 # it.
 # The filter applies to every site, whichever AllocCheck run found it. When the scan finds allocation,
 # boxing or an abstract-eltype container and the filter leaves no site, the unfiltered proof is
-# returned, so the proof is never more permissive than the scan. Returns `(allocs, exempted, unplaced)`;
-# `unplaced` are the sites kept because the call graph does not name their specialization (`_off_graph`).
+# returned, so the proof is never more permissive than the scan. Returns `(allocs, exempted, unplaced, cut)`;
+# `unplaced` are the sites kept because the call graph does not name their specialization (`_off_graph`),
+# and `cut` is whether the reading of that graph ended at `_BARRIER_WALK_MAX`, which leaves sites in
+# `allocs` that the whole graph might place in the barrier.
 function _checked_allocs(@nospecialize(f), @nospecialize(types::Tuple))
     allocs = _not_own_excused(f, _raw_allocs(f, types))
-    _IGNORE_BARRIER[] || return (allocs, false, empty(allocs))
+    _IGNORE_BARRIER[] || return (allocs, false, empty(allocs), false)
     sig = StrictMode._alloc_signals(f, types)
-    sig.barrier || return (allocs, false, empty(allocs))
+    sig.barrier || return (allocs, false, empty(allocs), false)
     kept = filter(!_through_barrier, allocs)
     unplaced = empty(allocs)
+    cut = Ref(false)
     if !isempty(kept)
         nodes = Base.IdSet{Core.MethodInstance}()
-        inside = _only_through_barrier(StrictMode._entry_key(f, types), nodes)
+        inside = _only_through_barrier(StrictMode._entry_key(f, types), nodes, cut)
         if !isnothing(inside)
             filter!(a -> !(_site_mi(a) in inside), kept)
-            unplaced = filter(a -> _off_graph(a, nodes), kept)
+            # A graph that was cut names only part of what AllocCheck compiled.
+            cut[] || (unplaced = filter(a -> _off_graph(a, nodes), kept))
         end
     end
-    isempty(kept) && (sig.alloc || sig.boxing || !isnothing(sig.abscontainer)) && return (allocs, false, unplaced)
+    isempty(kept) && (sig.alloc || sig.boxing || !isnothing(sig.abscontainer)) && return (allocs, false, unplaced, cut[])
     excused = length(allocs) - length(kept)
     if excused > 0
         name = something(_barrier_frame_name(allocs), :barrier)
@@ -795,7 +847,7 @@ function _checked_allocs(@nospecialize(f), @nospecialize(types::Tuple))
             "$excused allocation site(s) inside it are excused, $(length(kept)) other(s) checked as " *
             "usual. Disable with set_ignore_barrier!(false)." maxlog = 1
     end
-    return (kept, isempty(kept) && excused > 0, unplaced)
+    return (kept, isempty(kept) && excused > 0, unplaced, cut[])
 end
 
 # Whether the call graph `nodes` does not name the specialization compiled around the site `a`. The
@@ -818,6 +870,12 @@ function _unplaced_note(unplaced)
         "that reading; please report it."
 end
 
+# What a failure says when the reading of the call graph ended at its limit.
+_cut_note(cut::Bool) = cut ? " The call graph has more than $_BARRIER_WALK_MAX function bodies, the most that are " *
+    "read to find the sites reached only through an allocation barrier or an exempt function, so a site whose " *
+    "backtrace does not itself name one is counted as the call's own and may be in code that is excused. " *
+    "Prove a smaller call for a verdict on that code." : ""
+
 # Running pending finalizers is not the call's own allocation. Base's `unlock` does it on every lock,
 # `Condition` and `Threads.Event`; finalizers are code registered elsewhere, and they run at other GC
 # points too. A Base slow path that allocates for its own sake (a contended lock) is still judged.
@@ -836,9 +894,10 @@ end
 
 _frame_mi(@nospecialize(fr)) = (l = fr.linfo; l isa Core.CodeInstance ? l.def : l)
 
-# The allocation sites split by owner: `(own, by, unplaced)`, the sites that are the call's own, the exempt
-# functions that account for the rest, each with the reason its exemption gave, and the own sites the
-# call graph was asked about and does not name (`_off_graph`). A site is taken from
+# The allocation sites split by owner: `(own, by, unplaced, cut)`, the sites that are the call's own, the exempt
+# functions that account for the rest, each with the reason its exemption gave, the own sites the
+# call graph was asked about and does not name (`_off_graph`), and whether the reading of that graph ended
+# at `_BARRIER_WALK_MAX` while an exemption is declared. A site is taken from
 # the call only when the call graph places it in an exempt function; any other site is the call's.
 # A site is an exempt function's when its
 # backtrace passes through a frame whose METHOD an exemption covers for `:noalloc`: matched on the
@@ -857,6 +916,7 @@ function _exempt_split(allocs, @nospecialize(sig))
     unplaced = empty(allocs)
     inside = nothing
     nodes = Base.IdSet{Core.MethodInstance}()
+    cut = Ref(false)
     for a in allocs
         if !hasproperty(a, :backtrace)
             push!(own, a)
@@ -878,7 +938,7 @@ function _exempt_split(allocs, @nospecialize(sig))
             _runs_handed_in(a, k, mi) ? (e = nothing) : break
         end
         if isnothing(e) && !framed
-            isnothing(inside) && (inside = something(_only_through_exempt(sig, nodes), IdDict{Core.MethodInstance, Any}()))
+            isnothing(inside) && (inside = something(_only_through_exempt(sig, nodes, cut), IdDict{Core.MethodInstance, Any}()))
             e = get(inside, _site_mi(a), nothing)
             # An empty `nodes` is a graph that was not read in full, which places no site.
             isempty(nodes) || !_off_graph(a, nodes) || push!(unplaced, a)
@@ -890,7 +950,7 @@ function _exempt_split(allocs, @nospecialize(sig))
             p in by || push!(by, p)
         end
     end
-    return own, Tuple(by), unplaced
+    return own, Tuple(by), unplaced, cut[] && !isempty(StrictMode.exemptions())
 end
 
 # Whether the allocation site `a`, under the exempt function at backtrace frame `k`, runs code that
@@ -953,13 +1013,14 @@ const _BARRIER_WALK_MAX = 4096
 # compiled once, and AllocCheck ends the backtrace of its sites at a frame named "multiple call
 # sites", so the backtrace cannot say whether the barrier is on every path to it; this call graph
 # can. `nothing` when the graph outside the barriers could not be read in full, since an edge the
-# walk did not see may reach any site. `nodes` receives every specialization the graph names.
-function _only_through_barrier(@nospecialize(sig), nodes = Base.IdSet{Core.MethodInstance}())
+# walk did not see may reach any site. `nodes` receives every specialization the graph names, and `cut` is
+# set when a walk ended at `_BARRIER_WALK_MAX`.
+function _only_through_barrier(@nospecialize(sig), nodes = Base.IdSet{Core.MethodInstance}(), cut = Ref(false))
     root = StrictMode._key_instance(sig, Base.get_world_counter())
     root isa Core.MethodInstance || return nothing
-    outside, barriers, complete = _invoke_reach(Core.MethodInstance[root], true)
+    outside, barriers, complete = _invoke_reach(Core.MethodInstance[root], true; cut)
     (complete && !isempty(barriers)) || return nothing
-    inside, _, _ = _invoke_reach(collect(barriers), false)
+    inside, _, _ = _invoke_reach(collect(barriers), false; cut)
     union!(nodes, outside, barriers, inside)
     return Base.IdSet{Core.MethodInstance}(mi for mi in inside if !(mi in outside))
 end
@@ -968,13 +1029,14 @@ end
 # handed-in code is read in full (`StrictMode._handed_code`), each mapped to that callee's exemption.
 # The code it calls that its caller handed in, and all that this reaches, is the caller's, and so is
 # not in the result. `nothing` when the graph could not be read in full. `nodes` receives every
-# specialization the graph names, and stays empty when it could not be read in full.
-function _only_through_exempt(@nospecialize(sig), nodes = Base.IdSet{Core.MethodInstance}())
+# specialization the graph names, and stays empty when it could not be read in full. `cut` is set when a
+# walk ended at `_BARRIER_WALK_MAX`.
+function _only_through_exempt(@nospecialize(sig), nodes = Base.IdSet{Core.MethodInstance}(), cut = Ref(false))
     root = StrictMode._key_instance(sig, Base.get_world_counter())
     root isa Core.MethodInstance || return nothing
     excuses(mi) = !isnothing(StrictMode._mi_exemption(mi; declared_in_module = true)) &&
         StrictMode._handed_code(StrictMode._callee_key(mi))[2]
-    outside, stops, complete = _invoke_reach(Core.MethodInstance[root], true; isstop = excuses)
+    outside, stops, complete = _invoke_reach(Core.MethodInstance[root], true; isstop = excuses, cut)
     (complete && !isempty(stops)) || return nothing
     handed = Core.MethodInstance[]
     for ex in stops, h in first(StrictMode._handed_code(StrictMode._callee_key(ex)))
@@ -983,7 +1045,7 @@ function _only_through_exempt(@nospecialize(sig), nodes = Base.IdSet{Core.Method
         push!(handed, mi)
     end
     if !isempty(handed)
-        theirs, _, done = _invoke_reach(handed, false)
+        theirs, _, done = _invoke_reach(handed, false; cut)
         done || return nothing
         union!(outside, theirs)
     end
@@ -991,7 +1053,7 @@ function _only_through_exempt(@nospecialize(sig), nodes = Base.IdSet{Core.Method
     seen = copy(outside)
     for ex in stops
         e = StrictMode._mi_exemption(ex; declared_in_module = true)
-        reached, _, done = _invoke_reach(Core.MethodInstance[ex], true; isstop = mi -> any(x -> x === mi, handed))
+        reached, _, done = _invoke_reach(Core.MethodInstance[ex], true; isstop = mi -> any(x -> x === mi, handed), cut)
         done || return nothing
         union!(seen, reached)
         for mi in reached
@@ -1012,14 +1074,20 @@ end
 # `complete` is false when a body could not be read, when the specialization an edge leads to could
 # not be determined, when a call could still be compiled statically
 # without an `:invoke` (`Core.invoke` and its kin, a `@cfunction`, an opaque closure), or when the
-# walk reached `_BARRIER_WALK_MAX` bodies. `isstop` names what counts as a barrier.
-function _invoke_reach(roots::Vector{Core.MethodInstance}, stop::Bool; isstop = StrictMode._mi_is_barrier)
+# walk reached `_BARRIER_WALK_MAX` bodies, which also sets `cut`. `isstop` names what counts as a barrier.
+function _invoke_reach(
+        roots::Vector{Core.MethodInstance}, stop::Bool;
+        isstop = StrictMode._mi_is_barrier, cut::Ref{Bool} = Ref(false)
+    )
     reached = Base.IdSet{Core.MethodInstance}(roots)
     barriers = Base.IdSet{Core.MethodInstance}()
     queue = copy(roots)
     complete = true
     while !isempty(queue)
-        length(reached) > _BARRIER_WALK_MAX && return (reached, barriers, false)
+        if length(reached) > _BARRIER_WALK_MAX
+            cut[] = true
+            return (reached, barriers, false)
+        end
         mi = pop!(queue)
         ci = _reach_body(mi)
         if !(ci isa Core.CodeInfo)
@@ -1884,6 +1952,8 @@ function _proof_findings(
     allocs = isnothing(checked) ? nothing : checked[1]
     # The sites kept because the call graph does not name their specialization (`_off_graph`).
     unplaced = isnothing(checked) ? Any[] : checked[3]
+    # Whether the reading of that graph ended at its limit.
+    cut = !isnothing(checked) && checked[4]
     out = StrictFinding[]
     for g in guarantees
         shared = StrictMode._compiled_output_finding(g, f, types, md, fn, sg; tier = :proof)
@@ -1899,8 +1969,9 @@ function _proof_findings(
                 # sets them aside, and the call's own sites decide the result: none of its own is
                 # the exempt-only result, own sites that all wait are a wait, anything else is an
                 # allocation.
-                own, by, offgraph = _exempt_split(allocs, StrictMode._entry_key(f, types))
-                note = _unplaced_note(filter(a -> any(u -> u === a, unplaced) || any(u -> u === a, offgraph), own))
+                own, by, offgraph, excut = _exempt_split(allocs, StrictMode._entry_key(f, types))
+                note = _unplaced_note(filter(a -> any(u -> u === a, unplaced) || any(u -> u === a, offgraph), own)) *
+                    _unmatched_note(own) * _cut_note((cut || excut) && !isempty(own))
                 file, line = _first_loc(isempty(own) ? allocs : own, false)
                 nexempt = length(allocs) - length(own)
                 if !isempty(own) && all(_scheduler_site, own)
@@ -1946,11 +2017,13 @@ function _proof_findings(
                 push!(out, _unproven(md, fn, sg, g, "AllocCheck could not analyze this signature: $alloc_error"))
             else
                 boxing = filter(_is_boxing, allocs)
+                note = _unmatched_note(boxing) * _cut_note(cut && !isempty(boxing))
                 file, line = _first_loc(allocs, true)
                 push!(
                     out, _mkproof(
                         md, fn, sg, g, !isempty(boxing),
-                        "boxing / dynamic dispatch" * _widened_sites_note(f, types, boxing), file, line
+                        "boxing / dynamic dispatch" * _widened_sites_note(f, types, boxing) *
+                            (isempty(note) ? "" : "." * note), file, line
                     )
                 )
             end

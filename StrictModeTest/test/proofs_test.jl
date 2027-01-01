@@ -1905,3 +1905,116 @@ end
     @test all(only_base, (Int, String, BigFloat, Regex, Dict{String, Int}, Vector{Tuple{Int, Symbol}}, Type{Int}, typeof(log)))
     @test !any(only_base, (Any, Real, Vector{Any}, Task, Channel{Int}, Base.RefValue{Any}, Module, Type{S.Item}, S.Item, Vector{S.Item}, DataType))
 end
+
+@testitem "a caught throw in code with no line of its own fails the proof" begin
+    using StrictMode, StrictModeTest, Test
+
+    module Lineless
+    # The generator returns an expression with no `LineNumberNode`, so the call in it has no line.
+    @generated function gate(f::F, args::Vararg{Any, N}) where {F, N}
+        return Expr(:block, Expr(:meta, :inline), :(f($((:(args[$i]) for i in eachindex(args))...))))
+    end
+    @noinline function inner(n)
+        n > 3 || return n
+        throw(DomainError(n))
+    end
+    direct(n::Int) = try
+        inner(n)
+    catch
+        -1
+    end
+    viagate(n::Int) = try
+        gate(inner, n)
+    catch
+        -1
+    end
+    # Two throws nothing catches: one beside a `try`, one in a handler.
+    function beside(n::Int)
+        m = gate(inner, n)
+        return try
+            m ÷ n
+        catch
+            -1
+        end
+    end
+    inhandler(n::Int) = try
+        10 ÷ n
+    catch
+        gate(inner, n)
+    end
+    end
+    M = Lineless
+    T = (Int,)
+    AC = StrictModeTest.AllocCheck
+    SF = Base.StackTraces.StackFrame
+    thrown(sites) = count(a -> a isa AC.AllocationSite && a.type === DomainError, sites)
+    for (f, n) in ((M.direct, 1), (M.viagate, 1), (M.beside, 0), (M.inhandler, 0))
+        @test thrown(AC.check_allocs(f, T; ignore_throw = false)) == 1
+        @test thrown(first(StrictModeTest._checked_allocs(f, T))) == n
+        @test StrictMode._failed(only(proof_findings(f, T; guarantees = (:noalloc,)))) == (n == 1)
+    end
+
+    site(f) = only(filter(a -> a isa AC.AllocationSite && a.type === DomainError, AC.check_allocs(f, T; ignore_throw = false)))
+    moved(fr) = SF(fr.func, fr.file, 99999, fr.linfo, fr.from_c, fr.inlined, fr.pointer)
+    # A call whose lines match no statement is placed by the callee it invokes.
+    a = site(M.direct)
+    a.backtrace[2] = moved(a.backtrace[2])
+    @test length(StrictModeTest._caught_sites([a])) == 1
+    a = site(M.beside)
+    a.backtrace[end] = moved(a.backtrace[end])
+    @test isempty(StrictModeTest._caught_sites([a]))
+    # With no callee to go by, the site is kept and the failure's note names it.
+    a = site(M.direct)
+    popfirst!(a.backtrace)
+    a.backtrace[1] = moved(a.backtrace[1])
+    kept = StrictModeTest._caught_sites([a])
+    @test length(kept) == 1
+    @test occursin("could not be matched to a statement", StrictModeTest._unmatched_note(kept))
+    @test occursin("proofs_test.jl:99999", StrictModeTest._unmatched_note(kept))
+    @test isempty(StrictModeTest._unmatched_note([site(M.direct)]))
+    # A body that catches nothing has no statement the site could be caught at.
+    a = site(M.beside)
+    pop!(a.backtrace)
+    a.backtrace[1] = moved(a.backtrace[1])
+    @test isempty(StrictModeTest._caught_sites([a]))
+end
+
+@testitem "a call graph past the walk's limit is named in the failure" begin
+    using StrictMode, StrictModeTest, Test
+
+    module CutWalk
+    using StrictMode
+    @noinline helper(n::Int; k::Int = 1) = (w = zeros(n + k); w[1] + length(w))
+    @noinline sized(n::Int) = helper(n) + helper(n; k = 3)
+    @noinline barrier!(n::Int) = sized(n)
+    @noinline exempted(n::Int) = sized(n)
+    @strict_exempt :noalloc reason = "test" exempted
+    by_barrier(n::Int) = barrier!(n) + 1
+    by_exempt(n::Int) = exempted(n) + 1
+    end
+    M = CutWalk
+    M.by_barrier(3); M.by_exempt(3)
+    register_alloc_barrier!(M.barrier!)
+    limit = StrictModeTest._BARRIER_WALK_MAX
+    proof(f) = only(proof_findings(f, (Int,); guarantees = (:noalloc,)))
+    try
+        before = (proof(M.by_barrier), proof(M.by_exempt))
+        @test !StrictMode._failed(before[1]) && before[2].code === :SM0018
+        @test !any(f -> occursin("call graph", f.reason), before)
+        # A limit of one body stands for a call graph larger than the real one.
+        @eval StrictModeTest const _BARRIER_WALK_MAX = 1
+        for f in (M.by_barrier, M.by_exempt)
+            r = Base.invokelatest(proof, f)
+            @test r.code === :SM0002
+            @test occursin("more than 1 function bodies", r.reason)
+            @test !occursin("please report it", r.reason)
+        end
+    finally
+        @eval StrictModeTest const _BARRIER_WALK_MAX = $limit
+        delete!(StrictMode._ALLOC_BARRIERS, M.barrier!)
+        store = StrictMode._store_for(Base.moduleroot(parentmodule(M)), StrictMode._LOCAL_BARRIERS)
+        isnothing(store) || filter!(g -> g !== M.barrier!, store)
+        StrictMode._BARRIER_GEN[] += 1
+        StrictMode.clear_cache!()
+    end
+end
