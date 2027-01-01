@@ -218,7 +218,10 @@ The same holds for a throw raised *inside a callee* the try body calls, inlined 
 handler can return is read with none of its statements skipped as error paths, and so is everything it
 calls, since any throw below it ends in that handler. Both tiers count what the callee allocates there:
 the scan keeps a separate verdict for each body read in that context, and the proof keeps a site whose
-frames outside the caught call lie on no error path.
+frames outside the caught call lie on no error path. A callee called from several places counts there when
+one of its calls is caught; an error helper whose every call is uncaught does not. AllocCheck does not
+name the callers of such a site, so the proof reads them from the call graph, and when it cannot read
+every call it keeps the site and the failure's reason says so.
 
 A handler that returns only for one type of exception is read as such when the typed IR shows it:
 `catch err; err isa T || rethrow(); …`, whose first test is `isa` of the caught exception against a

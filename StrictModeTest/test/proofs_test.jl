@@ -2018,3 +2018,191 @@ end
         StrictMode.clear_cache!()
     end
 end
+
+@testitem "a helper called from several places is judged by every call of it" begin
+    using StrictMode, StrictModeTest, Test
+
+    # `inner` is compiled once, so AllocCheck ends the backtrace of its sites at "multiple call sites".
+    module Merged
+    @noinline function inner(n)
+        n > 3 || return n
+        throw(DomainError(n))
+    end
+    @noinline mid(n) = inner(n) + 1
+    @noinline other(n) = n > 7 ? throw(DomainError(n)) : n
+    @noinline bad(n) = throw(ArgumentError("bad value $n"))
+    # Caught at the first call, uncaught at the second.
+    function twice(n::Int)
+        return try
+            inner(n)
+        catch
+            inner(n - 10)
+        end
+    end
+    # Caught through another function, uncaught when called directly.
+    function through(n::Int)
+        a = try
+            mid(n)
+        catch
+            -1
+        end
+        return a + inner(n - 10)
+    end
+    # The handler returns for the error thrown.
+    function righttype(n::Int)
+        a = try
+            inner(n)
+        catch err
+            err isa DomainError || rethrow()
+            -1
+        end
+        return a + inner(n - 10)
+    end
+    # Passing controls. The handler rethrows the error thrown:
+    function othertype(n::Int)
+        a = try
+            inner(n)
+        catch err
+            err isa ArgumentError || rethrow()
+            -1
+        end
+        return a + inner(n - 10)
+    end
+    # Two calls nothing catches, in a body with a `try` and in one without:
+    function beside(n::Int)
+        a = inner(n)
+        return try
+            10 ÷ a
+        catch
+            inner(n - 10)
+        end
+    end
+    function uncaught(n::Int)
+        a = inner(n)
+        return a + inner(n - 10)
+    end
+    # An error helper whose message builds a string, called only on the way to an error:
+    function messages(n::Int)
+        n == 9 && bad(n)
+        a = try
+            10 ÷ n
+        catch
+            -1
+        end
+        n == 11 && bad(n + 1)
+        return a
+    end
+    # Two helpers that throw the same error, whose constructor is what is called from two places:
+    function constructor(n::Int)
+        a = inner(n)
+        b = other(n)
+        return try
+            10 ÷ a
+        catch
+            b
+        end
+    end
+    end
+    M = Merged
+    T = (Int,)
+    S = StrictModeTest
+    merged(a) = any(fr -> fr.func === Symbol("multiple call sites"), a.backtrace)
+    every(f) = S.AllocCheck.check_allocs(f, T; ignore_throw = false)
+    for f in (M.twice, M.through, M.righttype)
+        @test count(merged, every(f)) >= 2
+        @test length(first(S._checked_allocs(f, T))) == 2
+        @test StrictMode._failed(only(proof_findings(f, T; guarantees = (:noalloc,))))
+    end
+    for f in (M.othertype, M.beside, M.uncaught, M.messages, M.constructor)
+        @test any(merged, every(f))
+        @test isempty(first(S._checked_allocs(f, T)))
+        @test !StrictMode._failed(only(proof_findings(f, T; guarantees = (:noalloc,))))
+    end
+
+    # A site whose calls are not all known is kept, and the failure's note says so.
+    unread(complete, named) = () -> (; contexts = IdDict{Core.MethodInstance, Vector{Any}}(), complete, named = () -> named)
+    inner = Base.method_instance(M.inner, T)
+    sites = filter(a -> a isa S.AllocCheck.AllocationSite && a.type === DomainError, every(M.uncaught))
+    @test isempty(S._caught_sites(copy(sites), unread(true, (inner,))))
+    for (complete, named) in ((false, (inner,)), (true, ()))
+        kept = S._caught_sites([typeof(a)(a.type, copy(a.backtrace)) for a in sites], unread(complete, named))
+        @test length(kept) == 1
+        @test occursin("not every call of it could be read", S._unmatched_note(kept))
+    end
+end
+
+@testitem "an uncaught throw on the line of its check passes the proof in a handler" begin
+    using StrictMode, StrictModeTest, Test
+
+    module OneLine
+    @noinline inner(n) = n > 3 ? throw(DomainError(n)) : n
+    handler(n::Int) = try
+        10 ÷ n
+    catch
+        inner(n)
+    end
+    caught(n::Int) = try
+        inner(n)
+    catch
+        -1
+    end
+    end
+    M = OneLine
+    T = (Int,)
+    # `DomainError` does not specialize on its argument: the body of `inner` names `DomainError(::Any)`
+    # and AllocCheck's frame names `DomainError(::Int64)`, in which the argument is boxed.
+    boxes(f) = count(a -> a isa StrictModeTest.AllocCheck.AllocationSite && a.type === Int, f)
+    @test boxes(StrictModeTest.AllocCheck.check_allocs(M.handler, T; ignore_throw = false)) == 1
+    @test isempty(first(StrictModeTest._checked_allocs(M.handler, T)))
+    @test boxes(first(StrictModeTest._checked_allocs(M.caught, T))) == 1
+    for g in (:noalloc, :noboxing)
+        @test !StrictMode._failed(only(proof_findings(M.handler, T; guarantees = (g,))))
+        @test StrictMode._failed(only(proof_findings(M.caught, T; guarantees = (g,))))
+    end
+end
+
+@testitem "a throw caught only in excused code is not the caller's" begin
+    using StrictMode, StrictModeTest, Test
+
+    # `inner` is called inside an exempt function or a barrier and by the caller, and compiled once.
+    module Excused
+    using StrictMode
+    @noinline function inner(n)
+        n > 3 || return n
+        throw(DomainError(n))
+    end
+    @noinline catches(n::Int) = try
+        inner(n)
+    catch
+        -1
+    end
+    @noinline exempted(n::Int) = catches(n)
+    @noinline barrier!(n::Int) = catches(n)
+    @noinline runs(g::G, n::Int) where {G} = g(n)
+    @strict_exempt :noalloc reason = "test" exempted
+    @strict_exempt :noalloc reason = "test" runs
+    # The caller's own call is uncaught.
+    by_exempt(n::Int) = exempted(n) + inner(n - 10)
+    by_barrier(n::Int) = barrier!(n) + inner(n - 10)
+    # The caller's own call is caught too, or the caller hands in the code that catches.
+    own_exempt(n::Int) = exempted(n) + catches(n - 10) + inner(n - 20)
+    own_barrier(n::Int) = barrier!(n) + catches(n - 10) + inner(n - 20)
+    handed(n::Int) = runs(catches, n) + inner(n - 10)
+    end
+    M = Excused
+    proof(f) = only(proof_findings(f, (Int,); guarantees = (:noalloc,)))
+    register_alloc_barrier!(M.barrier!)
+    try
+        @test proof(M.by_exempt).code === :SM0018
+        @test !StrictMode._failed(proof(M.by_barrier))
+        for f in (M.own_exempt, M.own_barrier, M.handed)
+            @test proof(f).code === :SM0002
+        end
+    finally
+        delete!(StrictMode._ALLOC_BARRIERS, M.barrier!)
+        store = StrictMode._store_for(Base.moduleroot(parentmodule(M)), StrictMode._LOCAL_BARRIERS)
+        isnothing(store) || filter!(g -> g !== M.barrier!, store)
+        StrictMode._BARRIER_GEN[] += 1
+        StrictMode.clear_cache!()
+    end
+end

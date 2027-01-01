@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: a caught throw in a helper called from several places passed the allocation proof
+
+A function called from several places is compiled once, and AllocCheck does not name the callers of a site
+in it. StrictModeTest then read the function alone, so an allocation on its way to a throw was dropped
+even when a `catch` handles the throw at one of the calls, as in `try; inner(n); catch; inner(n - 10); end`.
+The proof now reads the calls that reach the function: such a site counts when one of them is caught, and
+an error helper whose every call is uncaught still has no site. A site caught only inside an exempt function
+or an allocation barrier is that function's. When not every call can be read, the site
+counts and the failure's reason says so.
+
+### Fixed: an uncaught throw in a handler failed the allocation proof
+
+A function that checks and throws on one line, `inner(n) = n > 3 ? throw(DomainError(n)) : n`, called from
+a handler, failed `:noalloc` and `:noboxing` on the box of the value passed to the exception. Julia's IR
+names `DomainError(::Any)` at that call and AllocCheck names `DomainError(::Int64)`. The call is now
+matched under either name, so the site is read as the error path it is on.
+
 ## 0.5.30
 
 ### Fixed: an empty counting loop was reported as a scalar hot loop

@@ -1103,7 +1103,21 @@ StrictModeTest/       — the PROOF tier, a SEPARATE package, sibling subfolder,
                         when no line matches (LLVM gives a merged call line 0). A group that matches
                         no statement of a body that catches is :unplaced: the site is KEPT, marked with
                         _UNMATCHED_FRAME and named in the reason (_unmatched_note). Failing to match
-                        must never read as an error path. The second
+                        must never read as an error path. The :invoke of a callee is matched by the
+                        specialization the statement names AND the one AllocCheck compiles for it
+                        (_compiled_callee): DomainError(::Any) in the IR is DomainError(::Int64) in a frame.
+                        A backtrace that ends at "multiple call sites" names no caller, so such a site is
+                        judged once per caught context the call reaches its outermost body in
+                        (_call_contexts, over _walk_body's steps along the compiled specializations, run only
+                        when such a site exists) and kept when one keeps it. A body with no context is
+                        reached only on error paths and its site is dropped, PROVIDED the walk was complete
+                        and _invoke_reach names the body; otherwise the site is KEPT, marked with
+                        _UNREAD_FRAME and named in the reason. A
+                        site kept this way ends with _CAUGHT_FRAME, which tells _checked_allocs and
+                        _exempt_split to place it by its CAUGHT calls (_caught_elsewhere: the same contexts,
+                        leaving out what runs below an excused callee, its handed-in code aside): the plain
+                        graph also holds calls on error paths, and through those a throw caught only inside
+                        an exempt function read as the caller's. The second
                         run is the cost: ~20 s on a @strict-guarded signature, measured.
                         _kept/_Stamp keep two reads for the session: the sites of a signature
                         (_SITES_MEMO) and what the walk
