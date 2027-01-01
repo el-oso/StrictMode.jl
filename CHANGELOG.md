@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.30
 
 ### Fixed: an empty counting loop was reported as a scalar hot loop
 
