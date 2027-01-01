@@ -142,7 +142,11 @@ barriers cannot be read in full. At most 4096 function bodies are read, and a fa
 graph says that the limit was reached. A site whose specialization the call graph does not name at all
 is kept too, and the failure's reason says that it could not be matched to the call graph and names
 the specialization: the graph is StrictModeTest's reading of what AllocCheck compiled, so that is a
-defect to report, not a property of your code. `divergence_report` / `StrictDivergence` run both engines on one
+defect to report, not a property of your code. The same backtrace names no caller of a helper that
+throws, so the calls that reach it decide whether its error path counts: it does when a `catch` that
+returns handles the throw at one of them (see "Error paths" in the guarantees page). When every
+call that is caught lies inside a barrier or an exempt function, the site is that function's.
+`divergence_report` / `StrictDivergence` run both engines on one
 signature and capture an **IP-free** record of any disagreement — anonymized signature shape,
 signal *categories*, and versions only — that you can send to the maintainers to fix the scan.
 Its `diverged` field lists each guarantee one engine fails and the other passes, and `isempty`

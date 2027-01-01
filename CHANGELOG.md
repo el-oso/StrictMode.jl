@@ -17,6 +17,23 @@ count it. StrictModeTest finds the `try` such a site is in by its line numbers. 
 now matched, and a call that no line matches is placed by the function it calls. A site that still
 matches no statement counts as the call's own, and the failure's reason says so and gives its location.
 
+### Fixed: a caught throw in a helper called from several places passed the allocation proof
+
+A function called from several places is compiled once, and AllocCheck does not name the callers of a site
+in it. StrictModeTest then read the function alone, so an allocation on its way to a throw was dropped
+even when a `catch` handles the throw at one of the calls, as in `try; inner(n); catch; inner(n - 10); end`.
+The proof now reads the calls that reach the function: such a site counts when one of them is caught, and
+an error helper whose every call is uncaught still has no site. A site caught only inside an exempt function
+or an allocation barrier is that function's. When not every call can be read, the site
+counts and the failure's reason says so.
+
+### Fixed: an uncaught throw in a handler failed the allocation proof
+
+A function that checks and throws on one line, `inner(n) = n > 3 ? throw(DomainError(n)) : n`, called from
+a handler, failed `:noalloc` and `:noboxing` on the box of the value passed to the exception. Julia's IR
+names `DomainError(::Any)` at that call and AllocCheck names `DomainError(::Int64)`. The call is now
+matched under either name, so the site is read as the error path it is on.
+
 ### Fixed: the allocation proof did not say that it stopped reading a large call graph
 
 StrictModeTest reads at most 4096 function bodies to find the sites reached only through an allocation

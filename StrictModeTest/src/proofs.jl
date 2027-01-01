@@ -146,7 +146,7 @@ function _check_allocs(@nospecialize(f), @nospecialize(types); caught::Bool = fa
     target, tt = callable ? (StrictMode._call_through, (StrictMode._ftype(f), types...)) : _backend_call(f, types)
     if ignore_throw && caught
         allocs, every = _allocs_both(target, Base.to_tuple_type(tt))
-        append!(allocs, _caught_sites(filter(a -> !(a in allocs), every)))
+        append!(allocs, _caught_sites(filter(a -> !(a in allocs), every), () -> _call_contexts(StrictMode._entry_key(f, types))))
     else
         allocs = AllocCheck.check_allocs(target, tt; ignore_throw)
     end
@@ -207,74 +207,189 @@ const _THROW_ONLY_RUNTIME = (
 # body drops the site; one in a try region whose handler can return keeps it, since what the groups
 # inside it do on their own error paths ends in that handler; one on a handler statement keeps it only
 # when no group inside lies on an error path, since a throw raised in a callee the handler calls is not
-# caught by that try. A backtrace AllocCheck cut short ("multiple call sites") is judged on the groups
-# it has. A try region whose handler returns only for a type `T` (`StrictMode._handler_filter`) keeps
-# the site only when no group inside it is on the way to a throw known to be no `T`: each group inside
-# is judged in that caught context (`StrictMode._join_caught`), as the scan reads those bodies. A call
-# that cannot raise a `T` (`:sealed`) ends that context for the groups inside it: their error paths end
-# the call, and what they do on the way to returning still counts.
+# caught by that try. A try region whose handler returns only for a type `T`
+# (`StrictMode._handler_filter`) keeps the site only when no group inside it is on the way to a throw
+# known to be no `T`: each group inside is judged in that caught context (`StrictMode._join_caught`), as
+# the scan reads those bodies. A call that cannot raise a `T` (`:sealed`) ends that context for the groups
+# inside it: their error paths end the call, and what they do on the way to returning still counts.
 # A site on the way to a bounds check's `BoundsError` (`_bounds_error_site`) that no enclosing handler
 # returns for is on an error path.
 # A site with a group no statement of its body matches (`:unplaced`) is kept, unless a group further out
 # lies on an error path, and its backtrace then ends with `_UNMATCHED_FRAME`, which the failure names.
-function _caught_sites(extra)
+# AllocCheck ends the backtrace of a site in a body called from several places at a frame named "multiple
+# call sites". Such a site is judged once for each caught context the call reaches its outermost body in
+# (`contexts()`, `_call_contexts`) and kept when one of them keeps it: a caught call makes it count, and a
+# body reached only on error paths has no context and no site kept. A site kept this way ends with
+# `_CAUGHT_FRAME`, or with `_UNREAD_FRAME` when it is kept because those contexts are not all known.
+function _caught_sites(extra, contexts = nothing)
+    verdicts = _caught_verdicts(extra, contexts)
+    for (a, v) in zip(extra, verdicts)
+        v isa Symbol && push!(a.backtrace, v === :unplaced ? _UNMATCHED_FRAME : v === :unread ? _UNREAD_FRAME : _CAUGHT_FRAME)
+    end
+    return extra[verdicts .!== false]
+end
+
+# For each site of `extra`, `false` when `_caught_sites` drops it, and otherwise `true` or why it is kept:
+# `:unplaced`, `:unread`, or `:merged` for a caught call of a body called from several places.
+function _caught_verdicts(extra, contexts)
     interp = Base.Compiler.NativeInterpreter(Base.get_world_counter())
     bodies = Dict{Tuple{Core.MethodInstance, Any}, Any}()
-    return filter(extra) do a
+    classes(mi, ctx) = get!(() -> _body_classes(interp, mi, ctx), bodies, (mi, ctx))
+    reach = nothing
+    return map(extra) do a
         a isa AllocCheck.AllocatingRuntimeCall && a.name in _THROW_ONLY_RUNTIME && return false
         hasproperty(a, :backtrace) || return false
-        groups = Tuple{Core.MethodInstance, Vector{Base.StackTraces.StackFrame}, Any}[]
-        group = Base.StackTraces.StackFrame[]
-        callee = nothing
-        for fr in a.backtrace
-            push!(group, fr)
-            fr.inlined && continue
-            mi = _frame_mi(fr)
-            mi isa Core.MethodInstance || break
-            push!(groups, (mi, copy(group), callee))
-            empty!(group)
-            callee = mi
+        groups = _frame_groups(a)
+        if isnothing(contexts) || isempty(groups) || !any(_is_merged_frame, a.backtrace)
+            return _caught_verdict(classes, a, extra, groups, false)
         end
-        ctx = false
-        inhandler = false
-        sealed = false
-        inner = nothing
-        built = a isa AllocCheck.AllocationSite && a.type isa Type ? a.type : nothing
-        for (k, (mi, g, c)) in Iterators.reverse(pairs(groups))
-            inner = get!(() -> _body_classes(interp, mi, ctx), bodies, (mi, ctx))
-            cls, rctx = _location_class(inner, g, c, k == 1 ? built : nothing)
-            cls === :dead && return false
-            if cls === :unplaced
-                push!(a.backtrace, _UNMATCHED_FRAME)
-                return true
-            elseif cls === :caught
-                ctx = StrictMode._join_caught(ctx, rctx)
-                ctx === true && return true
-            elseif cls === :sealed
-                sealed = true
-                ctx = false
-            elseif ctx === false
-                inhandler |= cls === :handler
-            end
-        end
-        (ctx isa Type ? !(BoundsError <: ctx) : sealed) && !isempty(groups) &&
-            _bounds_error_site(a, extra, inner, groups[1][2]) && return false
-        return ctx !== false || inhandler || sealed
+        isnothing(reach) && (reach = contexts())
+        outer = first(last(groups))
+        verdicts = Any[_caught_verdict(classes, a, extra, groups, ctx) for ctx in get(reach.contexts, outer, ())]
+        true in verdicts && return :merged
+        :unplaced in verdicts && return :unplaced
+        return reach.complete && (!isempty(verdicts) || outer in reach.named()) ? false : :unread
     end
+end
+
+_is_merged_frame(@nospecialize(fr)) = fr isa Base.StackTraces.StackFrame && fr.func === Symbol("multiple call sites")
+
+# The backtrace of `a` as one group of frames per compiled body, innermost first, each with the body's
+# specialization and that of the group inside it.
+function _frame_groups(@nospecialize(a))
+    groups = Tuple{Core.MethodInstance, Vector{Base.StackTraces.StackFrame}, Any}[]
+    group = Base.StackTraces.StackFrame[]
+    callee = nothing
+    for fr in a.backtrace
+        push!(group, fr)
+        fr.inlined && continue
+        mi = _frame_mi(fr)
+        mi isa Core.MethodInstance || break
+        push!(groups, (mi, copy(group), callee))
+        empty!(group)
+        callee = mi
+    end
+    return groups
+end
+
+# Whether the site `a`, whose outermost body runs in the caught context `ctx`, is kept (`_caught_sites`):
+# `true`, `false`, or `:unplaced` when a group matches no statement. `classes(mi, ctx)` is `_body_classes`.
+function _caught_verdict(classes, @nospecialize(a), extra, groups, @nospecialize(ctx))
+    ctx === true && return true
+    built = a isa AllocCheck.AllocationSite && a.type isa Type ? a.type : nothing
+    inhandler = false
+    sealed = false
+    inner = nothing
+    for (k, (mi, g, c)) in Iterators.reverse(pairs(groups))
+        inner = classes(mi, ctx)
+        cls, rctx = _location_class(inner, g, c, k == 1 ? built : nothing)
+        cls === :dead && return false
+        if cls === :unplaced
+            return :unplaced
+        elseif cls === :caught
+            ctx = StrictMode._join_caught(ctx, rctx)
+            ctx === true && return true
+        elseif cls === :sealed
+            sealed = true
+            ctx = false
+        elseif ctx === false
+            inhandler |= cls === :handler
+        end
+    end
+    (ctx isa Type ? !(BoundsError <: ctx) : sealed) && !isempty(groups) &&
+        _bounds_error_site(a, extra, inner, groups[1][2]) && return false
+    return ctx !== false || inhandler || sealed
+end
+
+# The caught contexts (`StrictMode._join_caught`) in which the call `key` (a body key) runs each
+# specialization AllocCheck compiles for it, along the calls that are on no error path: `contexts` maps
+# a specialization to them, and `complete` is false when a body or the target of a call in one could not
+# be read, so a context may be missing. `named()` is every specialization the call graph names, the ones
+# reached only on error paths included (`_invoke_reach`).
+# `excuse(mi)` is `nothing`, or `(; owner, handed)` for a callee that accounts for what it reaches, short of
+# the specializations `handed`, which are its caller's code. What runs below such a callee has no entry
+# in `contexts` for it, and `excused` maps it to the `owner`.
+function _call_contexts(@nospecialize(key), excuse = Returns(nothing))
+    world = Base.get_world_counter()
+    interp = Base.Compiler.NativeInterpreter(world)
+    contexts = IdDict{Core.MethodInstance, Vector{Any}}()
+    excused = IdDict{Core.MethodInstance, Any}()
+    excuses = IdDict{Core.MethodInstance, Any}()
+    entry = StrictMode._key_instance(key, world)
+    entry isa Core.MethodInstance || return (; contexts, excused, complete = false, named = () -> ())
+    complete = true
+    contexts[entry] = Any[false]
+    visited = Set{Any}([(entry, false, nothing)])
+    work = Any[(entry, false, nothing)]
+    while !isempty(work)
+        mi, incaught, under = pop!(work)
+        steps = try
+            first(_walk_body(interp, world, mi, incaught))
+        catch
+            complete = false
+            continue
+        end
+        for step in steps
+            step isa Symbol && continue
+            callee = isnothing(step) ? nothing : step[3]
+            if isnothing(callee)
+                complete = false
+                continue
+            end
+            ctx = step[2]
+            by = isnothing(under) ? get!(() -> excuse(callee), excuses, callee) : callee in under.handed ? nothing : under
+            (callee, ctx, by) in visited && continue
+            push!(visited, (callee, ctx, by))
+            push!(work, (callee, ctx, by))
+            isnothing(by) ? push!(get!(() -> Any[], contexts, callee), ctx) : get!(excused, callee, by.owner)
+        end
+    end
+    every = nothing
+    named() = @something every (every = first(_invoke_reach(Core.MethodInstance[entry], false)))
+    return (; contexts, excused, complete, named)
+end
+
+# Of the sites kept for a caught call of a body called from several places (`_CAUGHT_FRAME`), those no
+# caught call outside the callees `excuse` names accounts for, each as its backtrace mapped to the owner
+# of the callee that does. Such a body may also be reached outside them on an error path, so the call
+# graph alone (`_invoke_reach`) does not place the site.
+function _caught_elsewhere(allocs, @nospecialize(key), excuse)
+    out = IdDict{Any, Any}()
+    sites = filter(a -> _ends_with(a, _CAUGHT_FRAME), allocs)
+    isempty(sites) && return out
+    reach = _call_contexts(key, excuse)
+    for (a, v) in zip(sites, _caught_verdicts(sites, () -> reach))
+        v === false && (out[a.backtrace] = reach.excused[first(last(_frame_groups(a)))])
+    end
+    return out
 end
 
 # The last frame of a site `_caught_sites` kept because its lines match no statement.
 const _UNMATCHED_FRAME = Base.StackTraces.StackFrame("no matching statement", "unknown", 0)
-_is_unmatched(@nospecialize(a)) = hasproperty(a, :backtrace) && !isempty(a.backtrace) && last(a.backtrace) == _UNMATCHED_FRAME
+_is_unmatched(@nospecialize(a)) = _ends_with(a, _UNMATCHED_FRAME)
+_ends_with(@nospecialize(a), frame) = hasproperty(a, :backtrace) && !isempty(a.backtrace) && last(a.backtrace) == frame
+
+# The last frame of a site it kept because the calls that reach its body are not all known.
+const _UNREAD_FRAME = Base.StackTraces.StackFrame("callers not read in full", "unknown", 0)
+_is_unread(@nospecialize(a)) = _ends_with(a, _UNREAD_FRAME)
+# The last frame of a site it kept because a `catch` handles the throw at one of the calls of its body.
+const _CAUGHT_FRAME = Base.StackTraces.StackFrame("caught at one of its calls", "unknown", 0)
 
 # What a failure says of those sites.
 function _unmatched_note(sites)
-    unmatched = filter(_is_unmatched, sites)
-    isempty(unmatched) && return ""
-    at = unique!(String["$(basename(string(a.backtrace[1].file))):$(a.backtrace[1].line)" for a in unmatched])
-    return " " * string(length(unmatched)) * " site(s) on the way to a throw could not be matched to a statement, " *
-        "so whether a `catch` handles the throw is unknown and they are counted as the call's own: " *
-        join(at, ", ") * "."
+    note = ""
+    for (is, why) in (
+            (_is_unmatched, "could not be matched to a statement"),
+            (_is_unread, "are in a function called from several places, and not every call of it could be read"),
+        )
+        those = filter(is, sites)
+        isempty(those) && continue
+        at = unique!(String["$(basename(string(a.backtrace[1].file))):$(a.backtrace[1].line)" for a in those])
+        note *= " " * string(length(those)) * " site(s) on the way to a throw " * why * ", " *
+            "so whether a `catch` handles the throw is unknown and they are counted as the call's own: " *
+            join(at, ", ") * "."
+    end
+    return note
 end
 
 # Whether site `a` is a bounds check's throw of a `BoundsError`: a call to a `jl_bounds_error*` runtime
@@ -309,9 +424,10 @@ end
 # `:caught` (in a try region whose handler can return), `:handler` (a statement of a handler, reached
 # only through a catch, that is not an error path), `:sealed` (a call in a type's caught context that
 # cannot raise one, `StrictMode._callee_context`) or `:live`, with the line of each inlining level,
-# outermost first, the specialization of each `:invoke`, and the caught context a `:caught` statement's
-# handlers give (`StrictMode._caught_contexts`). `ctx` is the caught context the body runs in.
-# `nothing` for a body that cannot be read.
+# outermost first, the specializations of each `:invoke` (the one the statement names and the one
+# AllocCheck compiles for it, `_compiled_callee`, which its frames name), and the caught context a
+# `:caught` statement's handlers give (`StrictMode._caught_contexts`). `ctx` is the caught context the
+# body runs in. `nothing` for a body that cannot be read.
 function _body_classes(interp, mi::Core.MethodInstance, ctx = false)
     src = try
         Base.Compiler.typeinf_code(interp, mi, true)
@@ -329,9 +445,10 @@ function _body_classes(interp, mi::Core.MethodInstance, ctx = false)
         dead[i] ? :dead : sealed(i) ? :sealed : ctxs[i] !== false ? :caught : handler[i] ? :handler : :live
             for i in eachindex(src.code)
     ]
-    invoked = [
-        Meta.isexpr(st, :invoke) ? StrictMode._invoke_mi(st.args[1]) : nothing for st in src.code
-    ]
+    invoked = map(src.code) do st
+        named = Meta.isexpr(st, :invoke) ? StrictMode._invoke_mi(st.args[1]) : nothing
+        isnothing(named) ? () : (named, _compiled_callee(src, mi, st, named))
+    end
     refs = Any[_quiet_stmt(src, mi.specTypes, st) for st in src.code]
     news = Any[_built_type(src, i) for i in eachindex(src.code)]
     return (classes, [_stmt_lines(src, i) for i in eachindex(src.code)], invoked, ctxs, refs, news)
@@ -433,9 +550,9 @@ function _location_class(body, group::Vector{Base.StackTraces.StackFrame}, calle
         found && return (cls, ctx)
     end
     if !isnothing(callee)
-        best, cls, ctx = _location_class(classes, stacks, ctxs, group, i -> invoked[i] === callee)
+        best, cls, ctx = _location_class(classes, stacks, ctxs, group, i -> callee in invoked[i])
         best > 0 && return (cls, ctx)
-        calls = findall(c -> c === callee, invoked)
+        calls = findall(c -> callee in c, invoked)
         if !isempty(calls)
             cls = argmax(c -> _CLASS_RANK[c], classes[calls])
             return (cls, foldl(StrictMode._join_caught, (ctxs[i] for i in calls if classes[i] === :caught); init = false))
@@ -613,13 +730,13 @@ function _native_walk(@nospecialize(f), @nospecialize(types))
         caught |= c | (incaught !== false)
         for step in steps
             if step isa Tuple
-                callee, ctx = step
+                callee, ctx, _ = step
                 ps = get!(() -> Core.MethodInstance[], parents, callee)
                 mi in ps || push!(ps, mi)
                 (callee, ctx) in visited && continue
                 push!(visited, (callee, ctx))
                 push!(work, (callee, ctx))
-            else
+            elseif step isa Symbol
                 push!(found, (mi, step))
             end
         end
@@ -655,10 +772,11 @@ function _native_backtrace(mi::Core.MethodInstance, entry::Core.MethodInstance, 
 end
 
 # What the walk reads from one optimized body: in statement order, each `:invoke` as its
-# specialization and whether it is called in a caught context, and the callee name of each dynamic
-# call (a `Symbol`); and whether a statement read is one a caught throw reaches (`_caught_mask`). In a
-# caught context (`incaught`, `StrictMode._join_caught`) that returns whatever is thrown no statement
-# is an error path; in one that returns only for a type, the way to a throw known to be no such type
+# specialization, the caught context it is called in and the specialization AllocCheck compiles for it
+# (`_compiled_callee`), the callee name of each dynamic call (a `Symbol`), and `nothing` for a call that
+# may run code no `:invoke` names (`_unnamed_call`); and whether a statement read is one a caught throw
+# reaches (`_caught_mask`). In a caught context (`incaught`, `StrictMode._join_caught`) that returns
+# whatever is thrown no statement is an error path; in one that returns only for a type, the way to a throw known to be no such type
 # still is. Each callee is read in the context of its call. A body read in a type's context is not
 # kept: such a context is rare, and the memos hold the other two.
 function _walk_body(interp, world::UInt, mi::Core.MethodInstance, incaught = false)
@@ -679,7 +797,14 @@ function _walk_body_read(interp, mi::Core.MethodInstance, incaught)
         dead[i] && continue
         if Meta.isexpr(st, :invoke) || Meta.isexpr(st, :invoke_modify)
             callee = StrictMode._invoke_mi(st.args[1])
-            isnothing(callee) || push!(steps, (callee, StrictMode._callee_context(src, mi.specTypes, i, incaught, region)))
+            push!(
+                steps, isnothing(callee) ? nothing : (
+                        callee, StrictMode._callee_context(src, mi.specTypes, i, incaught, region),
+                        _compiled_callee(src, mi, st, callee),
+                    )
+            )
+        elseif _unnamed_call(st)
+            push!(steps, nothing)
         elseif Meta.isexpr(st, :call)
             ft = StrictMode._unwrap_lattice(StrictMode._stmt_arg_type(src, mi.specTypes, st.args[1]))
             ft isa Type && ft <: Union{Core.Builtin, Core.IntrinsicFunction, Core.OpaqueClosure} && continue
@@ -828,6 +953,10 @@ function _checked_allocs(@nospecialize(f), @nospecialize(types::Tuple))
     sig = StrictMode._alloc_signals(f, types)
     sig.barrier || return (allocs, false, empty(allocs), false)
     kept = filter(!_through_barrier, allocs)
+    elsewhere = _caught_elsewhere(
+        kept, StrictMode._entry_key(f, types), mi -> StrictMode._mi_is_barrier(mi) ? (; owner = true, handed = ()) : nothing
+    )
+    filter!(a -> !haskey(elsewhere, a.backtrace), kept)
     unplaced = empty(allocs)
     cut = Ref(false)
     if !isempty(kept)
@@ -909,7 +1038,8 @@ _frame_mi(@nospecialize(fr)) = (l = fr.linfo; l isa Core.CodeInstance ? l.def : 
 # A site reached through a function or closure the exempt function was handed is the caller's too
 # (`_runs_handed_in`). A site whose backtrace has no exempt frame, as when AllocCheck ends it at a
 # function compiled once for several callers, is the exempt function's when the call `sig` reaches
-# its specialization only through that exempt callee (`_only_through_exempt`).
+# its specialization only through that exempt callee (`_only_through_exempt`), or, for a site that counts
+# because a throw is caught, when only calls below that callee are caught (`_caught_elsewhere`).
 function _exempt_split(allocs, @nospecialize(sig))
     by = Pair{String, String}[]
     own = empty(allocs)
@@ -917,6 +1047,7 @@ function _exempt_split(allocs, @nospecialize(sig))
     inside = nothing
     nodes = Base.IdSet{Core.MethodInstance}()
     cut = Ref(false)
+    elsewhere = _caught_elsewhere(allocs, sig, _exempt_excuse)
     for a in allocs
         if !hasproperty(a, :backtrace)
             push!(own, a)
@@ -937,7 +1068,9 @@ function _exempt_split(allocs, @nospecialize(sig))
             # account for the site, so the walk goes on.
             _runs_handed_in(a, k, mi) ? (e = nothing) : break
         end
-        if isnothing(e) && !framed
+        if isnothing(e) && !framed && haskey(elsewhere, a.backtrace)
+            e = elsewhere[a.backtrace]
+        elseif isnothing(e) && !framed
             isnothing(inside) && (inside = something(_only_through_exempt(sig, nodes, cut), IdDict{Core.MethodInstance, Any}()))
             e = get(inside, _site_mi(a), nothing)
             # An empty `nodes` is a graph that was not read in full, which places no site.
@@ -951,6 +1084,17 @@ function _exempt_split(allocs, @nospecialize(sig))
         end
     end
     return own, Tuple(by), unplaced, cut[] && !isempty(StrictMode.exemptions())
+end
+
+# For `_call_contexts`: the exemption of a callee exempt from `:noalloc` whose handed-in code is read in full
+# (`StrictMode._handed_code`), with the specializations of that code.
+function _exempt_excuse(mi::Core.MethodInstance)
+    owner = StrictMode._mi_exemption(mi; declared_in_module = true)
+    isnothing(owner) && return nothing
+    found, complete = StrictMode._handed_code(StrictMode._callee_key(mi))
+    complete || return nothing
+    handed = Any[StrictMode._key_instance(h, Base.get_world_counter()) for h in found]
+    return all(h -> h isa Core.MethodInstance, handed) ? (; owner, handed) : nothing
 end
 
 # Whether the allocation site `a`, under the exempt function at backtrace frame `k`, runs code that
@@ -1112,15 +1256,20 @@ function _invoke_reach(
                         push!(queue, c)
                     end
                 end
-            elseif st.head === :call
-                v = StrictMode._sw_callee_value(st.args[1])
-                v isa Core.Builtin && nameof(v) in StrictMode._SW_DYNAMIC_BUILTINS && (complete = false)
-            elseif st.head in (:cfunction, :new_opaque_closure)
+            elseif _unnamed_call(st)
                 complete = false
             end
         end
     end
     return (reached, barriers, complete)
+end
+
+# Whether the statement `st` may run code that is compiled statically without an `:invoke` naming it.
+function _unnamed_call(@nospecialize(st))
+    Meta.isexpr(st, (:cfunction, :new_opaque_closure)) && return true
+    Meta.isexpr(st, :call) || return false
+    v = StrictMode._sw_callee_value(st.args[1])
+    return v isa Core.Builtin && nameof(v) in StrictMode._SW_DYNAMIC_BUILTINS
 end
 
 # The optimized body of the specialization `mi`, or `nothing` when it cannot be read: the scan's
