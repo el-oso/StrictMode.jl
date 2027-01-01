@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.30
+
+The repairs of the allocation proof in this section are in StrictModeTest 0.5.26.
 
 ### Fixed: a caught throw in a helper called from several places passed the allocation proof
 
@@ -35,8 +37,6 @@ handler calls it two times, as in `catch; a = use(make(n)); b = use(make(n + 1))
 site was kept. The same happened to a Base function called two times in a `try` whose handler returns only
 for an exception type Base cannot throw. Such a site now counts when a call of the function is on a path that
 returns. A function that allocates only on the way to a throw nothing catches still has no site.
-
-## 0.5.30
 
 ### Fixed: an empty counting loop was reported as a scalar hot loop
 
