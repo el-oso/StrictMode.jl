@@ -16,12 +16,14 @@ count it. StrictModeTest finds the `try` such a site is in by its line numbers. 
 `try`, was matched to other statements on the same line and its site was dropped. Such a statement is
 now matched, and a call that no line matches is placed by the function it calls. A site that still
 matches no statement counts as the call's own, and the failure's reason says so and gives its location.
+The repair is in StrictModeTest 0.5.26.
 
 ### Fixed: the allocation proof did not say that it stopped reading a large call graph
 
 StrictModeTest reads at most 4096 function bodies to find the sites reached only through an allocation
 barrier or an exempt function. In a larger call graph those sites count as the call's own. The reason
-of a `:noalloc` or `:noboxing` failure now says that the limit was reached. The limit is unchanged.
+of a `:noalloc` or `:noboxing` failure now says that the limit was reached. The limit is unchanged. The change is in
+StrictModeTest 0.5.26.
 
 ## 0.5.29
 
