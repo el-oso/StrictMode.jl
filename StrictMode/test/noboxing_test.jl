@@ -322,6 +322,8 @@ end
     # None of these specializes on `x`, so Julia compiles each once, for `Any`.
     @noinline store(@nospecialize(x)) = Holds(x)
     @noinline relay(@nospecialize(x)) = store(x)
+    # `donotdelete` has a side effect, so no call of this is evaluated at compile time.
+    @noinline store_unfolded(@nospecialize(x)) = (Base.donotdelete(x); Holds(x))
     @noinline read(@nospecialize(x)) = x isa Int ? x + 1 : 0
     @noinline domain(n) = n > 3 ? throw(DomainError(n)) : n
     store_int(n::Int) = store(n)
@@ -334,24 +336,37 @@ end
     end
     # No box: the reference exists before the call, or the callee keeps none.
     store_string(s::String) = store(s)
-    store_literal() = store(1.5)
     store_bool(b::Bool) = store(b)
     on_throw_path(n::Int) = n < 0 ? (store(n); error("negative")) : n
     # Julia boxes `n` at this call too. AllocCheck compiles `read` for `Int` and lists no site, and the
     # scan is not stricter than the proof.
     read_int(n::Int) = read(n)
-    for (f, T, boxes) in (
-            (store_int, (Int,), true), (store_struct, (Float64, Float64), true), (relay_int, (Int,), true),
-            (caught, (Int,), true),
-            (store_string, (String,), false), (store_literal, (), false), (store_bool, (Bool,), false),
-            (on_throw_path, (Int,), false), (read_int, (Int,), false),
+    # The box of a literal is a constant of the caller's code, so these allocate nothing when they run,
+    # and the scan passes them. AllocCheck compiles the callee for `Float64`, where the argument is no
+    # constant, and lists the box: the proof fails every such call that is not evaluated at compile
+    # time. `store(1.5)` is evaluated then, except under code coverage, whose counters are a side effect.
+    store_literal() = store(1.5)
+    store_literal_unfolded() = store_unfolded(1.5)
+    covered = !iszero(Base.JLOptions().code_coverage)
+    for (f, T, boxes, proof_boxes) in (
+            (store_int, (Int,), true, true), (store_struct, (Float64, Float64), true, true),
+            (relay_int, (Int,), true, true), (caught, (Int,), true, true),
+            (store_string, (String,), false, false), (store_bool, (Bool,), false, false),
+            (on_throw_path, (Int,), false, false), (read_int, (Int,), false, false),
+            (store_literal, (), false, covered), (store_literal_unfolded, (), false, true),
         )
         for g in (:noboxing, :noalloc)
             scan = only(findings(f, T; guarantees = (g,)))
             @test StrictMode._failed(scan) == boxes
-            @test StrictMode._failed(only(proof_findings(f, T; guarantees = (g,)))) == boxes
+            @test StrictMode._failed(only(proof_findings(f, T; guarantees = (g,)))) == proof_boxes
         end
     end
+    keep!(r, f::F, args...) where {F} = (r[] = f(args...).x; nothing)
+    r = Ref{Any}(0)
+    bytes(r, f::F, args...) where {F} = @allocated keep!(r, f, args...)
+    foreach(_ -> (bytes(r, store_literal), bytes(r, store_literal_unfolded), bytes(r, store_int, 1000)), 1:2)
+    @test bytes(r, store_literal) == bytes(r, store_literal_unfolded) == 0
+    @test bytes(r, store_int, 1000) == 16
     # The warning names the callee that stores the value.
     @test occursin("store", StrictMode._origin_note(store_int, (Int,); mode = :boxing))
 end
