@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: the scan passed a caught throw of an immutable exception
+
+`throw` keeps its argument as a reference, so an immutable exception such as a `DomainError` is allocated
+where it is thrown. The scan did not count that, and `@assert_noalloc`, `audit` and `findings` passed
+`try; work(n); catch; -1; end` with a `work` that throws a `DomainError`, which the allocation proof fails.
+They now report it for `:noalloc` where a `catch` that returns handles the throw, and for `:noboxing` too
+when the exception is plain data (`isbits`). `:typestable` is unaffected. A value boxed to be passed to a
+constructor that takes `Any`, such as the `n` of `DomainError(n)`, is still not reported by `:noboxing`.
+
 ## 0.5.30
 
 The repairs of the allocation proof in this section are in StrictModeTest 0.5.26.

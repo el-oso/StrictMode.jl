@@ -285,7 +285,11 @@ StrictMode/src/
                         data of Base's own (_only_base_data) cannot raise a T defined outside Base
                         (_cannot_raise): it is no way to the handler, and _callee_context reads
                         its body in context false (the proof's class :sealed). StrictModeTest's
-                        _body_classes/_caught_sites/_walk_body use the same functions. A callee exempt from
+                        _body_classes/_caught_sites/_walk_body use the same functions. A live
+                        `throw(x)` of an immutable x held outside the heap (_unboxed_immutable) is an
+                        allocation at the throw; of an isbits x it is boxing in mode :boxing only, since
+                        :typestable reads the boxing of mode :full as dispatch. The box of an isbits value
+                        passed to an `Any` parameter (the n of DomainError(n)) is not read (F49). A callee exempt from
                         :noalloc has its allocation AND its boxing excused in :alloc/:full mode (a
                         box is an allocation); :boxing mode, which :noboxing reads, excuses nothing.
                         What the caller HANDED it and it CALLS is the caller's: _handed_code walks

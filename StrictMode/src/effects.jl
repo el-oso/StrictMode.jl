@@ -1836,17 +1836,24 @@ end
 # `Bool` boxes to one of two constants and an 8-bit integer to an entry of a table: no allocation.
 const _PREBOXED = (Bool, UInt8, Int8)
 
-# Is `v` heap-allocated when it is written to a slot that holds a reference? Not when it is a literal
-# or a compile-time constant, whose box exists before the code runs; not when its type is not isbits,
-# a singleton, or one of `_PREBOXED`; and not when it is already a reference that a `PiNode` or a
-# `typeassert` narrowed to an isbits type, since the store then writes that reference.
-function _boxed_on_store(ci, @nospecialize(sig), @nospecialize(v))
+# Is `v` heap-allocated when it is written to a slot that holds a reference? Only an isbits value is
+# read as one: what a store does with any other immutable is judged where that is built
+# (`_immutable_escapes`).
+_boxed_on_store(ci, @nospecialize(sig), @nospecialize(v)) =
+    (T = _unwrap_lattice(_stmt_arg_type(ci, sig, v)); T isa DataType && isbitstype(T)) && _unboxed_immutable(ci, sig, v)
+
+# Is `v` an immutable value held outside the heap, so that carrying it as a reference allocates a copy?
+# Not when it is a literal or a compile-time constant, whose box exists before the code runs; not when
+# its type is a singleton, one of `_PREBOXED`, or one whose values are always references; and not when
+# it is already a reference that a `PiNode` or a `typeassert` narrowed, since that reference is then used.
+function _unboxed_immutable(ci, @nospecialize(sig), @nospecialize(v))
     for _ in 1:8
         (v isa Core.SSAValue || v isa Core.Argument) || return false
         T = _stmt_arg_type(ci, sig, v)
         T isa Core.Const && return false
         T = _unwrap_lattice(T)
-        (T isa DataType && isbitstype(T) && !Base.issingletontype(T) && !(T in _PREBOXED)) || return false
+        (T isa DataType && isconcretetype(T) && !ismutabletype(T) && Base.allocatedinline(T)) || return false
+        (Base.issingletontype(T) || T in _PREBOXED) && return false
         v isa Core.SSAValue || return true
         def = ci.code[v.id]
         if def isa Core.PiNode
@@ -2600,6 +2607,20 @@ function _scan_ci(
                     (!ignore_throw() || _returns_for(callee_caught(i), BoundsError))
                 alloc = true
                 isnothing(trace) || push!(trace, (i, st, :alloc))
+            end
+            # `throw` carries its argument as a reference, so an immutable exception is heap-allocated where
+            # it is thrown. The copy of an isbits one is a box, which `:boxing` counts; the other modes count
+            # it as an allocation alone, since `:typestable` reads their `boxing` as dispatch.
+            if callee === Core.throw && length(st.args) == 2 && !dead[i]
+                if mode === :boxing
+                    if !boxing && _boxed_on_store(ci, sig, st.args[2]) && !schedstmt(i)
+                        boxing = true
+                        isnothing(trace) || push!(trace, (i, st, :boxing))
+                    end
+                elseif !alloc && _unboxed_immutable(ci, sig, st.args[2])
+                    alloc = true
+                    isnothing(trace) || push!(trace, (i, st, :alloc))
+                end
             end
             if callee === Core.memorynew           # 1.12 `Memory` allocation is a builtin :call
                 if !(mode === :boxing || alloc || dead[i] || newsdead())

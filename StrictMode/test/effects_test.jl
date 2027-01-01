@@ -868,6 +868,60 @@ end
     @test !StrictMode._alloc_signals(middle, (Int,)).alloc
 end
 
+@testitem "a caught throw of an immutable exception allocates it" begin
+    using StrictMode
+    struct BitsError <: Exception
+        code::Int
+    end
+    struct EmptyError <: Exception end
+    # `throw` keeps its argument as a reference, so an immutable exception is heap-allocated there.
+    @noinline domain(n::Int) = n > 3 ? throw(DomainError(n)) : n
+    @noinline message(n::Int) = n > 3 ? throw(ErrorException("big")) : n
+    @noinline bits(n::Int) = n > 3 ? throw(BitsError(n)) : n
+    @noinline single(n::Int) = n > 3 ? throw(EmptyError()) : n
+    caught_domain(n::Int) = try domain(n) catch; -1 end
+    caught_message(n::Int) = try message(n) catch; -1 end
+    caught_inline(n::Int) = try n > 3 ? throw(DomainError(n)) : n catch; -1 end
+    caught_convert(x::Float64) = try Int(x) catch; -1 end
+    caught_bits(n::Int) = try bits(n) catch; -1 end
+    # Passing controls: nothing to allocate, nothing thrown, and a throw no handler returns for.
+    caught_single(n::Int) = try single(n) catch; -1 end
+    caught_div(a::Int, b::Int) = try div(a, b) catch; -1 end
+    normal_exit(n::Int) = try n + 1 catch; -1 end
+    rethrows(n::Int) = try domain(n) catch; rethrow() end
+    by_type(n::Int) = try domain(n) catch e; e isa BitsError || rethrow(); -1 end
+    function in_handler(n::Int)
+        try
+            single(n)
+        catch
+            domain(n - 10)
+        end
+    end
+    failed(f, tt, g) = StrictMode._failed(only(StrictMode.findings(f, tt; guarantees = (g,))))
+    for (f, tt) in ((caught_domain, (Int,)), (caught_message, (Int,)), (caught_inline, (Int,)), (caught_convert, (Float64,)))
+        @test StrictMode._alloc_signals(f, tt).alloc
+        @test failed(f, tt, :noalloc)
+    end
+    # The heap copy of an isbits value is a box, as where it is stored in a reference slot. Throwing it
+    # is no dispatch, so the function is as type-stable as before.
+    inline_bits(n::Int) = try n > 3 ? throw(BitsError(n)) : n catch; -1 end
+    @test failed(inline_bits, (Int,), :noboxing)
+    @test !failed(inline_bits, (Int,), :typestable)
+    @test failed(caught_bits, (Int,), :noboxing)
+    @test failed(caught_bits, (Int,), :noalloc)
+    for (f, tt) in (
+            (domain, (Int,)), (bits, (Int,)), (caught_single, (Int,)), (caught_div, (Int, Int)),
+            (normal_exit, (Int,)), (rethrows, (Int,)), (by_type, (Int,)), (in_handler, (Int,)),
+        )
+        @test !failed(f, tt, :noalloc)
+        @test !failed(f, tt, :noboxing)
+    end
+    # An exception already held as a reference is thrown as that reference.
+    relay(r::Base.RefValue{Any}) = try throw(r[]::DomainError) catch; -1 end
+    signals = StrictMode._alloc_signals(relay, (Base.RefValue{Any},))
+    @test !signals.alloc && !signals.boxing
+end
+
 @testitem "a bounds check that @inbounds removed is not a caught throw" begin
     using StrictMode
     # `get` indexes a `Dict`'s slots under `@inbounds`. The typed body still holds each check and the
