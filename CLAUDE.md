@@ -288,8 +288,11 @@ StrictMode/src/
                         _body_classes/_caught_sites/_walk_body use the same functions. A live
                         `throw(x)` of an immutable x held outside the heap (_unboxed_immutable) is an
                         allocation at the throw; of an isbits x it is boxing in mode :boxing only, since
-                        :typestable reads the boxing of mode :full as dispatch. The box of an isbits value
-                        passed to an `Any` parameter (the n of DomainError(n)) is not read (F49). A callee exempt from
+                        :typestable reads the boxing of mode :full as dispatch. An isbits value an :invoke
+                        passes to a parameter the compiled callee holds as a reference is boxed at the call: the scan also
+                        reads the callee's specialization for the call's own types (_unwidened_callee), the body AllocCheck
+                        compiles, and counts the box where that body needs it (it stores the argument in an `Any` field).
+                        A callee that only reads the argument boxes too and is reported by neither tier (F49). A callee exempt from
                         :noalloc has its allocation AND its boxing excused in :alloc/:full mode (a
                         box is an allocation); :boxing mode, which :noboxing reads, excuses nothing.
                         What the caller HANDED it and it CALLS is the caller's: _handed_code walks

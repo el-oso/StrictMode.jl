@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.30
 
 ### Fixed: the scan passed a caught throw of an immutable exception
 
@@ -8,10 +8,15 @@
 where it is thrown. The scan did not count that, and `@assert_noalloc`, `audit` and `findings` passed
 `try; work(n); catch; -1; end` with a `work` that throws a `DomainError`, which the allocation proof fails.
 They now report it for `:noalloc` where a `catch` that returns handles the throw, and for `:noboxing` too
-when the exception is plain data (`isbits`). `:typestable` is unaffected. A value boxed to be passed to a
-constructor that takes `Any`, such as the `n` of `DomainError(n)`, is still not reported by `:noboxing`.
+when the exception is plain data (`isbits`). `:typestable` is unaffected.
 
-## 0.5.30
+### Fixed: the scan passed a value boxed to be stored by a callee that takes `Any`
+
+A plain value such as an `Int` is boxed when it is passed to a parameter that the compiled callee holds as a
+reference, as the `n` of `DomainError(n)` or the argument of a `@nospecialize` constructor with an `Any`
+field. The scan did not report that box and the allocation proof did. The scan now reads the callee as it is
+compiled for the types of the call, and `:noboxing` and `:noalloc` report the box where that body stores the
+value. A callee that only reads such an argument is not reported, as in the proof.
 
 The repairs of the allocation proof in this section are in StrictModeTest 0.5.26.
 
